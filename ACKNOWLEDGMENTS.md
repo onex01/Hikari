@@ -1,0 +1,16 @@
+# Благодарности
+
+## Используется в сетевом тесте
+
+- [amdray / YMPSP](https://github.com/amdray/yandex_music_psp/tree/3e474dc118f0386cf8e85481459009a05651351d) — основа для инициализации Wi-Fi, PSP-сокетов, NTP, импорта ARK RNG и жизненного цикла OSK (`src/services/osk_input.c`). См. [уведомление MIT](licenses/YMPSP-MIT.txt).
+- [PSPDEV / PSPSDK](https://github.com/pspdev/pspsdk) — инструменты сборки и PSP API.
+- [ARK](https://github.com/PSP-Archive/ARK-4) — прошивка и экспорт `sctrlKernelRand`.
+- [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) — TLS и проверка сертификатов.
+- [cJSON](https://github.com/DaveGamble/cJSON) — разбор ответов JSON, SDK-библиотека. См. [MIT](licenses/cJSON-MIT.txt).
+- [Let's Encrypt / ISRG](https://letsencrypt.org/certificates/) — публичный корневой сертификат ISRG Root X1.
+- [Anixart](https://anixart-app.com/) и [AnixApi](https://github.com/Anixapp-Community/anixapi) — сервис каталога и справочник по маршрутам API.
+
+## Референсы для следующих этапов
+
+- [Tilefinch](https://github.com/stjanovitz/tilefinch) — воспроизведение видео, HLS и управление на PSP.
+- [AnixApp](https://github.com/Anixapp-Community/anixapp) — работа с источниками видео, озвучками и эпизодами.

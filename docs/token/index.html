@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://api-s.anixsekai.com; form-action 'none'; base-uri 'none'">
+  <title>Токен для Hikari</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="token.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Токен для Hikari</h1>
+    <p>Войдите с почтой и паролем Anixart. Браузер отправит их напрямую в API Anixart по HTTPS. GitHub Pages только отдаёт файлы страницы.</p>
+    <form id="sign-in">
+      <label for="email">Почта Anixart</label>
+      <input id="email" type="email" autocomplete="username" required>
+      <label for="password">Пароль Anixart</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button id="submit" disabled>Получить token.txt</button>
+    </form>
+    <noscript>Для входа нужно включить JavaScript.</noscript>
+    <p id="status" role="status"></p>
+    <a id="download" download="token.txt" hidden>Скачать token.txt</a>
+    <p>На PSP положите файл в <code>PSP/GAME/Hikari/config/token.txt</code> рядом с <code>EBOOT.PBP</code>. Храните токен как пароль.</p>
+  </main>
+</body>
+</html>

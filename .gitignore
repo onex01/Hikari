@@ -1,0 +1,13 @@
+# Local builds and SDK
+/build/
+/pspdev/
+hikari.log
+
+# Local credentials
+token.txt
+
+# Editor and OS files
+*~
+*.swp
+.DS_Store
+Thumbs.db

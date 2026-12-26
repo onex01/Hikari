@@ -1,0 +1,36 @@
+TARGET := hikari_net_test
+SOURCE_ROOT := ../../src
+CERTIFICATE := ../../assets/certs/isrg-root-x1.pem
+OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o
+
+vpath %.c $(SOURCE_ROOT) $(SOURCE_ROOT)/net
+vpath %.S $(SOURCE_ROOT)/net
+INCDIR := $(SOURCE_ROOT) $(SOURCE_ROOT)/net
+
+BUILD_PRX := 1
+PSP_LARGE_MEMORY := 0
+CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_WIFI_PROFILE=$(WIFI_PROFILE)
+ASFLAGS := -DHIKARI_API_CA_PEM='"$(CERTIFICATE)"'
+# mbedTLS 2.28 calls time() to check X.509 validity. Supply Hikari's UTC clock.
+LDFLAGS := -Wl,--wrap=time,-u,sceUtilityGetSystemParamInt
+LIBS := -lcjson -lmbedtls -lmbedx509 -lmbedcrypto -lpspnet_inet -lpspnet_resolver \
+        -lpspwlan -lpsputility -lpsprtc -lpspdisplay
+
+EXTRA_TARGETS := EBOOT.PBP
+PSP_EBOOT_TITLE := Hikari
+EXTRA_CLEAN := $(OBJS:.o=.d)
+
+ifneq ($(strip $(PSPDEV)),)
+export PATH := $(PSPDEV)/bin:$(PATH)
+endif
+PSP_CONFIG := $(if $(strip $(PSPDEV)),$(PSPDEV)/bin/psp-config,psp-config)
+PSPDEV ?= $(shell "$(PSP_CONFIG)" --pspdev-path 2>/dev/null)
+PSPSDK := $(shell "$(PSP_CONFIG)" --pspsdk-path 2>/dev/null)
+ifeq ($(strip $(PSPSDK)),)
+$(error PSPSDK not found; set PSPDEV or add its bin directory to PATH)
+endif
+include $(PSPSDK)/lib/build.mak
+
+$(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk
+api_ca.o: $(CERTIFICATE)
+-include $(OBJS:.o=.d)
