@@ -20,6 +20,23 @@ index 0dd0c86..7f95d2a 100644
              add_custom_target(tilefinch-voice-component-stage
                  COMMAND ${CMAKE_COMMAND} -E copy_if_different
                      "${TILEFINCH_VOICE_COMPONENT_PRX}"
+diff --git a/src/psp_media_hls.c b/src/psp_media_hls.c
+index 6f1f2e7..b230ede 100644
+--- a/src/psp_media_hls.c
++++ b/src/psp_media_hls.c
+@@ -192,6 +192,12 @@ static PspHlsIssueStatus psp_hls_issue(
+     PspMediaHlsContext *context, PspHlsRequest *request,
+     char *error, size_t error_size)
+ {
++    /* Native callers can enter media after the network ladder reached READY
++       without passing through the browser's next frame. Re-open the shared
++       admission gate here; transport initialization and TLS policy are still
++       required by enqueue below. */
++    if (fetch_background_transport_available())
++        fetch_background_transport_set_admission(true);
+     FetchPreparedPageRequest *prepared = budget_malloc_category(
+         context->budget, BUDGET_CATEGORY_NAVIGATION, sizeof(*prepared));
+     if (prepared == NULL) {
 diff --git a/src/psp_script_main.c b/src/psp_script_main.c
 index c4399b2..edef8b6 100644
 --- a/src/psp_script_main.c
