@@ -20,75 +20,20 @@ index 0dd0c86..7f95d2a 100644
              add_custom_target(tilefinch-voice-component-stage
                  COMMAND ${CMAKE_COMMAND} -E copy_if_different
                      "${TILEFINCH_VOICE_COMPONENT_PRX}"
-diff --git a/src/platform.c b/src/platform.c
-index 2ad1f24..fdb42b3 100644
---- a/src/platform.c
-+++ b/src/platform.c
-@@ -284,7 +284,7 @@ uint64_t tilefinch_platform_wall_time_ns(void)
-     if (installed_services.wall_time_ns != NULL) {
-         return installed_services.wall_time_ns(installed_services.context);
-     }
--#if defined(TIME_UTC)
-+#if defined(TIME_UTC) && !defined(__PSP__)
-     struct timespec value;
-     if (timespec_get(&value, TIME_UTC) == TIME_UTC) {
-         return (uint64_t) value.tv_sec * UINT64_C(1000000000)
-diff --git a/src/psp_media_resume.c b/src/psp_media_resume.c
-index 85b2a89..7ba9d40 100644
---- a/src/psp_media_resume.c
-+++ b/src/psp_media_resume.c
-@@ -1,5 +1,10 @@
- #include "psp_media_session_internal.h"
-
-+#ifdef __PSP__
-+#define HIKARI_PROGRESS_IMPLEMENTATION
-+#include "hikari_progress.h"
-+#endif
-+
- static void psp_media_persist_profile_change(PspMediaSession *media)
- {
-     if (media == NULL) return;
-@@ -50,6 +55,9 @@ void psp_media_note_resume_output(PspMediaSession *media, uint64_t pts_us)
-     media->resume_output_us = pts_us;
-     media->resume_output_observed = true;
-     media->resume_output_blocked = false;
-+#ifdef __PSP__
-+    hikari_progress_frame(media, false);
-+#endif
- }
-
- void psp_media_capture_resume_audio(PspMediaSession *media)
-@@ -83,6 +91,9 @@ void psp_media_clear_resume_evidence(PspMediaSession *media)
-
- bool psp_media_record_resume(PspMediaSession *media, bool persist)
- {
-+#ifdef __PSP__
-+    if (persist && media != NULL) hikari_progress_frame(media, true);
-+#endif
-     if (media == NULL || media->profile == NULL
-         || !tilefinch_settings_save_playback_positions(media->profile))
-         return false;
-diff --git a/src/psp_media_session.c b/src/psp_media_session.c
-index 7bf68c0..27e9e41 100644
---- a/src/psp_media_session.c
-+++ b/src/psp_media_session.c
-@@ -8,6 +8,9 @@
-
- #include "media_backend_psp_policy.h"
- #include "psp_media_session_internal.h"
-+#ifdef __PSP__
-+#include "hikari_progress.h"
-+#endif
- #include "tilefinch/youtube_subtitles.h"
- #include "tilefinch/media_failure_message.h"
- #include "tilefinch/media_mp3.h"
-@@ -4284,6 +4287,9 @@ bool psp_media_advance(
- #endif
-     changed = pending_visual || changed;
-     if (ended && !media->machine.ended) {
-+#ifdef __PSP__
-+        hikari_progress_save(media, true, true);
-+#endif
-         psp_media_dispatch(media, (PspMediaEvent) {
-             .type = PSP_MEDIA_EVENT_PLAYBACK_ENDED
-         }, "playback-ended");
+diff --git a/src/psp_script_main.c b/src/psp_script_main.c
+index c4399b2..edef8b6 100644
+--- a/src/psp_script_main.c
++++ b/src/psp_script_main.c
+@@ -504,6 +504,12 @@ PSP_VALIDATION_SHARED TILEFINCH_COLD_PATH void psp_exit_console(
+      * showing 32-bit bytes read as 565, and this costs one vblank.
+      */
+     (void) psp_display_video_end(&psp_display);
++    if (exit_to != NULL && strstr(exit_to, "playback.done") != NULL) {
++        FILE *done = fopen(exit_to, "wb");
++        if (done != NULL) fclose(done);
++        fflush(NULL);
++        sceKernelExitThread(0);
++    }
+ #ifdef TILEFINCH_PSP_VALIDATION_LOG
+     if (exit_to != NULL && exit_to[0] != '\0')
+         (void) psp_exit_handoff(exit_to);

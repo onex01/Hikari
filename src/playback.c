@@ -4,6 +4,7 @@
 
 #include <pspkernel.h>
 #include <psploadexec_kernel.h>
+#include <pspmodulemgr.h>
 #include <mbedtls/sha256.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -182,6 +183,10 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
     handoff_dir(executable, dir);
     if (!*dir) return VIDEO_CONFIG_ERROR;
     snprintf(eboot, sizeof(eboot), "%s/EBOOT.PBP", dir);
+    char module[168];
+    snprintf(module, sizeof(module), "%s/tilefinch-browser.prx", dir);
+    char done[168];
+    snprintf(done, sizeof(done), "%s/playback.done", dir);
     snprintf(path, sizeof(path), "%s/hikari-player.txt", dir);
     int custom = regular_file(path) && regular_file(eboot);
     static const char *const roots[] = { "ms0:/PSP/GAME/TILEFINCH", "ef0:/PSP/GAME/TILEFINCH" };
@@ -199,6 +204,7 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
     snprintf(path, sizeof(path), "%s/offline", dir);
     sceIoMkdir(path, 0777);
     clear_handoff(dir);
+    remove(done);
 
     /* Standalone Tilefinch reads roots.pem next to EBOOT. Ship no alternative
        trust policy: use the root bundle from the installed player. */
@@ -217,7 +223,8 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
     }
     char config[768];
     int config_length = snprintf(config, sizeof(config), "url=%s\nnetwork_profile=%d\nexit_to=%s\n",
-                                 direct ? TF_STARTUP_URL : url, network_profile, executable);
+                                 direct ? TF_STARTUP_URL : url, network_profile,
+                                 regular_file(module) ? done : executable);
     if (config_length < 0 || (size_t)config_length >= sizeof(config)) return VIDEO_CONFIG_ERROR;
     snprintf(path, sizeof(path), "%s/boot.cfg", dir);
     if (write_file(path, config, (size_t)config_length) != 0) return VIDEO_CONFIG_ERROR;
@@ -237,6 +244,39 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
             snprintf(path, sizeof(path), "%s/episode.txt", dir);
             if (size < 0 || (size_t)size >= sizeof(config) || write_file(path, config, size)) return VIDEO_CONFIG_ERROR;
         }
+    }
+
+    /* The relocatable player runs as a child module. Hikari remains the
+       owner of the process, so the catalog, artwork cache and API state stay
+       alive while the video is playing. The EBOOT below remains the fallback
+       for installations which only have the standalone player. */
+    if (regular_file(module)) {
+        hikari_log("Video: starting native Tilefinch module");
+        hikari_log_sync();
+        SceUID loaded = sceKernelLoadModule(module, 0, NULL);
+        if (loaded >= 0) {
+            int status = -1;
+            int started = sceKernelStartModule(loaded, (SceSize)strlen(module) + 1,
+                                               module, &status, NULL);
+            hikari_log("Video: native Tilefinch module returned start=%d status=%d", started, status);
+            if (started >= 0 && status == 0) {
+                unsigned waited = 0;
+                while (!regular_file(done) && waited++ < 36000) sceKernelDelayThread(100000);
+                if (!regular_file(done)) {
+                    hikari_log("Video: native Tilefinch did not signal exit");
+                    sceKernelStopModule(loaded, 0, NULL, &status, NULL);
+                    sceKernelUnloadModule(loaded);
+                    clear_handoff(dir);
+                    return VIDEO_LAUNCH_ERROR;
+                }
+                sceKernelStopModule(loaded, 0, NULL, &status, NULL);
+                sceKernelUnloadModule(loaded);
+                clear_handoff(dir);
+                return VIDEO_OK;
+            }
+            sceKernelUnloadModule(loaded);
+        }
+        hikari_log("Video: native module unavailable; falling back to EBOOT");
     }
 
     hikari_log("Video: launching Tilefinch (%s)", custom ? "Hikari player" : "installed slot");
