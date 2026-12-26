@@ -12,7 +12,7 @@ void psp_net_stop(void);
 int psp_net_resolve(const char *host, struct in_addr *address);
 int psp_net_nonblocking_socket(int type);
 int psp_net_wait(int fd, short events, uint64_t deadline_us);
-int psp_net_connect(struct in_addr address, unsigned short port);
+int psp_net_connect(struct in_addr address, unsigned short port, int (*interrupt)(void *), void *context);
 int psp_net_seed(void);
 int psp_net_entropy(void *context, unsigned char *output, size_t length);
 

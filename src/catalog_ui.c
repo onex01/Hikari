@@ -722,7 +722,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         if (*selected >= count) *selected = 0;
         if (!retry_wifi_at && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
             view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
-            artwork_request("", 0);
+            artwork_request("", ART_THUMBNAIL);
             render(&view, profile, version, items, count, *selected, page, source);
             view.video.count = actions->video_choices(token, &view.video);
             if (view.video.level == VIDEO_EPISODE) playback_progress(settings->executable, &view.video, profile->id);
@@ -741,7 +741,9 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             else if ((view.details && view.detail_tab == INFO) || (!view.details && settings->list_posters))
                 image = view.details && view.release.release.image[0] ? view.release.release.image : items[*selected]->image;
         }
-        artwork_request(image, view.details && view.detail_tab == GALLERY && *image);
+        enum ArtworkSize image_size = ART_THUMBNAIL;
+        if (view.details) image_size = view.detail_tab == GALLERY ? ART_GALLERY : ART_CARD;
+        artwork_request(image, image_size);
         artwork_poll();
         render(&view, profile, version, items, count, *selected, page, source);
         unsigned int pressed = 0, idle_frames = 0;

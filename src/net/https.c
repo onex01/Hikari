@@ -54,6 +54,11 @@ static int interrupted(Connection *connection)
     return atomic_load(&connection->cancelled);
 }
 
+static int interrupt_connection(void *context)
+{
+    return interrupted(context);
+}
+
 static int send_data(void *context, const unsigned char *buffer, size_t length)
 {
     Connection *connection = context;
@@ -237,7 +242,8 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
         snprintf(diagnostic, diagnostic_size, "Host resolution failed: 0x%08X", (unsigned int)rc);
         return rc;
     }
-    session->connection.fd = psp_net_connect(address, session->hub_host && !session->public_hub ? 8443 : 443);
+    session->connection.fd = psp_net_connect(address, session->hub_host && !session->public_hub ? 8443 : 443,
+                                              interrupt_connection, &session->connection);
     if (session->connection.fd < 0) {
         snprintf(diagnostic, diagnostic_size, "TCP connect failed: %d", session->connection.fd);
         return session->connection.fd;
@@ -337,12 +343,12 @@ static int write_request(Connection *connection, const char *request, size_t req
 
 static int request_https(const char *host, const char *path, const char *form, int kind,
                          HttpResponse *response, char *body, size_t capacity,
-                         char *diagnostic, size_t diagnostic_size)
+                         char *diagnostic, size_t diagnostic_size, int (*interrupt)(void *), void *context)
 {
     *response = (HttpResponse){0};
 
     int api = kind < IMAGE;
-    MediaConnection asset = { .connection.fd = -1 };
+    MediaConnection asset = { .connection = { .fd = -1, .interrupt = interrupt, .interrupt_context = context } };
     MediaConnection *session = api ? &api_session : &asset;
     Connection *connection = &session->connection;
     char request[4096];
@@ -425,11 +431,11 @@ static int request_https(const char *host, const char *path, const char *form, i
 int https_api_request(ApiRequest kind, const char *path, const char *form, HttpResponse *response,
                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
 {
-    return request_https(API_HOST, path, form, kind, response, body, capacity, diagnostic, diagnostic_size);
+    return request_https(API_HOST, path, form, kind, response, body, capacity, diagnostic, diagnostic_size, NULL, NULL);
 }
 
 int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,
-                        char *diagnostic, size_t diagnostic_size)
+                         char *diagnostic, size_t diagnostic_size, int (*interrupt)(void *), void *context)
 {
     static const char *const hosts[] = { "s.anixmirai.com", "s3.anixmirai.com" };
     *response = (HttpResponse){0};
@@ -440,7 +446,8 @@ int https_image_request(const char *url, HttpResponse *response, char *body, siz
             if (strncmp(authority, hosts[i], length) != 0 || authority[length] != '/') continue;
             const char *path = authority + length;
             if (strlen(path) > 1024 || strcspn(path, "\r\n\t #\\") != strlen(path)) break;
-            return request_https(hosts[i], path, NULL, IMAGE, response, body, capacity, diagnostic, diagnostic_size);
+            return request_https(hosts[i], path, NULL, IMAGE, response, body, capacity,
+                                 diagnostic, diagnostic_size, interrupt, context);
         }
     }
     snprintf(diagnostic, diagnostic_size, "Unsupported image host or URL");
@@ -458,7 +465,7 @@ int https_libria_page(const char *url, HttpResponse *response, char *body, size_
         return -EINVAL;
     }
     return request_https(host, url + 8 + sizeof(host) - 1, NULL, PROVIDER_PAGE,
-                         response, body, capacity, diagnostic, diagnostic_size);
+                          response, body, capacity, diagnostic, diagnostic_size, NULL, NULL);
 }
 
 MediaConnection *https_media_create(void)

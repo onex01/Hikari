@@ -195,8 +195,9 @@ int psp_net_wait(int fd, short events, uint64_t deadline_us)
     }
 }
 
-int psp_net_connect(struct in_addr address, unsigned short port)
+int psp_net_connect(struct in_addr address, unsigned short port, int (*interrupt)(void *), void *context)
 {
+    if (interrupt(context)) return -EINTR;
     int fd = psp_net_nonblocking_socket(SOCK_STREAM);
     if (fd < 0)
         return fd;
@@ -210,8 +211,12 @@ int psp_net_connect(struct in_addr address, unsigned short port)
     int error = sceNetInetGetErrno();
     int rc = -error;
     if (error == EINPROGRESS || error == EAGAIN || error == EWOULDBLOCK) {
-        rc = psp_net_wait(fd, SCE_NET_INET_POLLOUT,
-                          sceKernelGetSystemTimeWide() + CONNECT_TIMEOUT_US);
+        uint64_t deadline = sceKernelGetSystemTimeWide() + CONNECT_TIMEOUT_US;
+        do {
+            uint64_t until = sceKernelGetSystemTimeWide() + 100000;
+            rc = psp_net_wait(fd, SCE_NET_INET_POLLOUT, until < deadline ? until : deadline);
+            if (interrupt(context)) { rc = -EINTR; break; }
+        } while (rc == -ETIMEDOUT && (uint64_t)sceKernelGetSystemTimeWide() < deadline);
         if (rc == 0) {
             socklen_t length = sizeof(error);
             if (sceNetInetGetsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0)
