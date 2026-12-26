@@ -15,4 +15,11 @@ int https_image_request(const char *url, HttpResponse *response, char *body, siz
 int https_libria_page(const char *url, HttpResponse *response, char *body, size_t capacity,
                       char *diagnostic, size_t diagnostic_size);
 
+typedef struct MediaConnection MediaConnection;
+MediaConnection *https_media_create(void);
+void https_media_set_interrupt(MediaConnection *media, int (*interrupt)(void *), void *context);
+void https_media_cancel(MediaConnection *media);
+void https_media_destroy(MediaConnection *media);
+int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *context, size_t limit,
+                    const HttpRange *range, HttpResponse *response);
 #endif

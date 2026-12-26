@@ -8,6 +8,8 @@ enum { LINE_CAPACITY = 1024, HEADER_LIMIT = 8192 };
 
 typedef struct {
     HttpRead read;
+    HttpSink sink;
+    void *sink_context;
     void *context;
     int error;
     size_t pos, end;
@@ -52,7 +54,12 @@ static size_t read_body(Reader *reader, char *body, size_t remaining)
     while (remaining > 0 && fill(reader)) {
         size_t available = reader->end - reader->pos;
         size_t count = available < remaining ? available : remaining;
-        memcpy(body + copied, reader->buffer + reader->pos, count);
+        if (reader->sink) {
+            if (reader->sink(reader->sink_context, reader->buffer + reader->pos, count)) {
+                reader->error = -1;
+                break;
+            }
+        } else memcpy(body + copied, reader->buffer + reader->pos, count);
         reader->pos += count;
         copied += count;
         remaining -= count;
@@ -82,7 +89,26 @@ static int read_number(const char *text, unsigned int base, uint64_t *number)
     return 1;
 }
 
-static const char *read_response(Reader *reader, HttpResponse *response, char *body, size_t capacity)
+static int read_range(char *value, HttpResponse *response)
+{
+    if (response->total || strncmp(value, "bytes ", 6)) return -1;
+    char *start = value + 6;
+    char *end = strchr(start, '-');
+    char *total = end ? strchr(end + 1, '/') : NULL;
+    if (!total) return -1;
+    *end++ = 0;
+    *total++ = 0;
+    uint64_t first, last, length;
+    if (!read_number(start, 10, &first) || !read_number(end, 10, &last) ||
+        !read_number(total, 10, &length) || first > last || last >= length) return -1;
+    response->range_start = first;
+    response->range_end = last;
+    response->total = length;
+    return 0;
+}
+
+static const char *read_response(Reader *reader, HttpResponse *response, char *body, size_t capacity,
+                                 const HttpRange *range)
 {
     char line[LINE_CAPACITY];
     int length = read_line(reader, line);
@@ -92,6 +118,7 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
         return "Invalid HTTP status line";
     response->status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
 
+    response->reusable = line[7] == '1';
     size_t total_headers = (size_t)length + 2;
     int chunked = 0, has_length = 0;
     uint64_t content_length = 0;
@@ -114,6 +141,11 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
         while (end > value && (end[-1] == ' ' || end[-1] == '\t'))
             *--end = '\0';
 
+        if (reader->sink && !strcasecmp(line, "Content-Range") && read_range(value, response))
+            return "Invalid Content-Range";
+        if (!strcasecmp(line, "Connection") && !strcasecmp(value, "close")) response->reusable = 0;
+        if (!strcasecmp(line, "Location") && strlen(value) < sizeof(response->location))
+            strcpy(response->location, value);
         if (strcasecmp(line, "Transfer-Encoding") == 0) {
             if (chunked || strcasecmp(value, "chunked") != 0)
                 return "Unsupported HTTP transfer encoding";
@@ -137,7 +169,24 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
 
     if (response->status < 200 || response->status == 204 || response->status == 304)
         return NULL;
+    if (reader->sink && response->status != (range ? 206 : 200)) {
+        response->reusable = 0;
+        return NULL;
+    }
+    if (range) {
+        if (!response->total || response->range_start != range->start) return "Invalid media range";
+        uint64_t last = range->end < response->total ? range->end : response->total - 1;
+        uint64_t length = last - range->start + 1;
+        if (response->range_end != last || length > capacity ||
+            (has_length && length != content_length)) return "Invalid media range length";
+        capacity = length;
+        if (!chunked) {
+            has_length = 1;
+            content_length = length;
+        }
+    }
     if (!chunked) {
+        if (!has_length) response->reusable = 0;
         if (has_length && content_length > capacity)
             return "HTTP body exceeds size limit";
         size_t limit = has_length ? (size_t)content_length : capacity;
@@ -165,12 +214,12 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
                 if (trailers > HEADER_LIMIT)
                     return "HTTP trailer limit exceeded";
             } while (length > 0);
-            return NULL;
+            return range && response->length != capacity ? "Incomplete HTTP range" : NULL;
         }
 
         if (chunk_size > capacity - response->length)
             return "HTTP body exceeds size limit";
-        size_t copied = read_body(reader, body + response->length, (size_t)chunk_size);
+        size_t copied = read_body(reader, body ? body + response->length : NULL, (size_t)chunk_size);
         response->length += copied;
         if (copied != chunk_size)
             return "Incomplete HTTP chunk body";
@@ -184,10 +233,22 @@ const char *http_read_response(HttpRead read, void *context, HttpResponse *respo
 {
     Reader reader = { .read = read, .context = context };
     *response = (HttpResponse){0};
-    const char *message = read_response(&reader, response, body, capacity);
+    const char *message = read_response(&reader, response, body, capacity, NULL);
     *io_error = reader.error;
     /* This staging buffer can contain authentication response bytes. */
     volatile unsigned char *wipe = (volatile unsigned char *)&reader;
     for (size_t i = 0; i < sizeof(reader); ++i) wipe[i] = 0;
+    return message;
+}
+
+const char *http_stream_response(HttpRead read, void *context, HttpResponse *response,
+                                 HttpSink sink, void *sink_context, size_t limit,
+                                 const HttpRange *range, int *io_error)
+{
+    Reader reader = { .read = read, .context = context, .sink = sink, .sink_context = sink_context };
+    *response = (HttpResponse){0};
+    const char *message = read_response(&reader, response, NULL, limit, range);
+    *io_error = reader.error;
+    if (reader.pos != reader.end || message) response->reusable = 0;
     return message;
 }

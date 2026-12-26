@@ -113,6 +113,19 @@ int token_file_read(const char *executable, char token[TOKEN_CAPACITY])
     return result;
 }
 
+int token_file_logout(const char *executable)
+{
+    static const char *const files[] = {
+        "config/token.txt.tmp", "config/token.txt.bak", "config/profile.txt", "config/token.txt"
+    };
+    char path[TOKEN_PATH_CAPACITY];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        if (token_path(executable, files[i], path)) return -1;
+        if (remove(path) && errno != ENOENT) return -1;
+    }
+    return 0;
+}
+
 int token_file_save(const char *executable, const char *token)
 {
     char dir[TOKEN_PATH_CAPACITY], path[TOKEN_PATH_CAPACITY];
@@ -370,7 +383,13 @@ int api_profile(const cJSON *root, Profile *profile)
         utf8_copy(profile->login, sizeof(profile->login), login->valuestring);
     int id = episode_count(identity, "id");
     if (!id) id = episode_count(identity, "@id");
-    if (!id) id = episode_count(cJSON_GetObjectItemCaseSensitive(root, "profileToken"), "profileId");
+    if (!id) id = episode_count(identity, "profile_id");
+    if (!id) id = episode_count(identity, "profileId");
+    if (!id) id = episode_count(root, "profile_id");
+    if (!id) id = episode_count(root, "profileId");
+    const cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "profileToken");
+    if (!id) id = episode_count(session, "profileId");
+    if (!id) id = episode_count(session, "profile_id");
     if (id) profile->id = id;
     const cJSON *rating = cJSON_GetObjectItemCaseSensitive(root, "rating_score");
     if (!rating) rating = cJSON_GetObjectItemCaseSensitive(identity, "rating_score");
@@ -387,6 +406,21 @@ int api_profile(const cJSON *root, Profile *profile)
         profile->favorites = episode_count(identity, "favorite_count");
     if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, "watched_episode_count")))
         profile->watched = episode_count(identity, "watched_episode_count");
+    return 0;
+}
+
+int api_profile_search_id(const cJSON *root, const char *login)
+{
+    int code;
+    if (!login || !*login || api_code(root, &code) || code != 0) return 0;
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "content");
+    if (!cJSON_IsArray(items)) return 0;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, items) {
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "login");
+        if (cJSON_IsString(name) && !strcmp(name->valuestring, login))
+            return episode_count(item, "id");
+    }
     return 0;
 }
 

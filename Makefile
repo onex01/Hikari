@@ -8,11 +8,17 @@ endif
 
 BUILD_DIR := build/profile-$(WIFI_PROFILE)
 PSP_MAKE = $(MAKE) --no-print-directory -C "$(BUILD_DIR)" -f ../../mk/psp.mk WIFI_PROFILE=$(WIFI_PROFILE)
+FFMPEG_DIR := build/ffmpeg/ffmpeg-6.1.2
+FFMPEG_LIBS := $(FFMPEG_DIR)/libavformat/libavformat.a $(FFMPEG_DIR)/libavcodec/libavcodec.a \
+               $(FFMPEG_DIR)/libavutil/libavutil.a
 
 .PHONY: all clean rebuild help
 
-all: | $(BUILD_DIR)
+all: $(FFMPEG_LIBS) | $(BUILD_DIR)
 	+$(PSP_MAKE) all
+
+$(FFMPEG_LIBS) &: tools/build-ffmpeg.sh
+	PSPDEV="$(or $(PSPDEV),$(shell psp-config --pspdev-path))" sh tools/build-ffmpeg.sh
 
 $(BUILD_DIR):
 	mkdir -p "$@"

@@ -15,5 +15,6 @@
 
 ## Референсы для следующих этапов
 
-- [Tilefinch](https://github.com/stjanovitz/tilefinch) — воспроизведение видео, HLS и управление на PSP.
+- [Tilefinch](https://github.com/stjanovitz/tilefinch) — исследования возможностей декодера и вывода видео на PSP.
+- [FFmpeg](https://ffmpeg.org/) — программный декодер H.264 и демультиплексор MP4.
 - [AnixApp](https://github.com/Anixapp-Community/anixapp) — работа с источниками видео, озвучками и эпизодами.

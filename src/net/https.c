@@ -1,8 +1,13 @@
 #include "https.h"
+#include "native_hls.h"
+#include "log.h"
+#include <stdlib.h>
+#include <stdatomic.h>
 #include "diagnostics.h"
 #include "psp_net.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <pspkernel.h>
@@ -24,13 +29,24 @@
 
 enum { TLS_TIMEOUT_US = 20000000, HTTP_TIMEOUT_US = 60000000, ASSET_TIMEOUT_US = 8000000 };
 
-extern const char hikari_api_ca_pem[];
+extern const char hikari_api_ca_pem[], hikari_media_ca_pem[];
 
 typedef struct {
     int fd;
+    atomic_int cancelled;
+    int (*interrupt)(void *);
+    void *interrupt_context;
+    int media;
     uint64_t deadline_us;
     mbedtls_ssl_context ssl;
 } Connection;
+
+static int interrupted(Connection *connection)
+{
+    if (!atomic_load(&connection->cancelled) && connection->interrupt &&
+        connection->interrupt(connection->interrupt_context)) atomic_store(&connection->cancelled, 1);
+    return atomic_load(&connection->cancelled);
+}
 
 static int send_data(void *context, const unsigned char *buffer, size_t length)
 {
@@ -63,9 +79,17 @@ static int retry_io(Connection *connection, int *result)
 {
     if (*result != MBEDTLS_ERR_SSL_WANT_READ && *result != MBEDTLS_ERR_SSL_WANT_WRITE)
         return 0;
-    int rc = psp_net_wait(connection->fd,
-                          *result == MBEDTLS_ERR_SSL_WANT_READ ? SCE_NET_INET_POLLIN : SCE_NET_INET_POLLOUT,
-                          connection->deadline_us);
+    int rc;
+    do {
+        if (interrupted(connection)) {
+            *result = MBEDTLS_ERR_NET_POLL_FAILED;
+            return 0;
+        }
+        uint64_t until = sceKernelGetSystemTimeWide() + 100000;
+        if (until > connection->deadline_us) until = connection->deadline_us;
+        rc = psp_net_wait(connection->fd,
+                          *result == MBEDTLS_ERR_SSL_WANT_READ ? SCE_NET_INET_POLLIN : SCE_NET_INET_POLLOUT, until);
+    } while (rc == -ETIMEDOUT && (uint64_t)sceKernelGetSystemTimeWide() < connection->deadline_us);
     if (rc == 0)
         return 1;
     *result = rc == -ETIMEDOUT ? MBEDTLS_ERR_SSL_TIMEOUT : MBEDTLS_ERR_NET_POLL_FAILED;
@@ -76,7 +100,9 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
 {
     Connection *connection = context;
     int rc;
+    if (connection->media) connection->deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
     do {
+        if (interrupted(connection)) return MBEDTLS_ERR_NET_POLL_FAILED;
         if ((uint64_t)sceKernelGetSystemTimeWide() >= connection->deadline_us)
             return MBEDTLS_ERR_SSL_TIMEOUT;
         rc = mbedtls_ssl_read(&connection->ssl, buffer, capacity);
@@ -86,76 +112,139 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
 
 enum { FORM, JSON, SEARCH_JSON, IMAGE, PROVIDER_PAGE };
 
-static int request_https(const char *host, const char *path, const char *form, int kind,
-                         HttpResponse *response, char *body, size_t capacity,
-                         char *diagnostic, size_t diagnostic_size)
-{
-    *response = (HttpResponse){0};
+struct MediaConnection {
+    Connection connection;
+    mbedtls_ssl_config config;
+    mbedtls_x509_crt ca;
+    mbedtls_ctr_drbg_context drbg;
+    char host[256];
+};
 
+static void disconnect(MediaConnection *session)
+{
+    if (session->connection.fd < 0) return;
+    sceNetInetClose(session->connection.fd);
+    mbedtls_ssl_free(&session->connection.ssl);
+    mbedtls_ssl_config_free(&session->config);
+    mbedtls_x509_crt_free(&session->ca);
+    mbedtls_ctr_drbg_free(&session->drbg);
+    session->connection.fd = -1;
+    session->host[0] = 0;
+}
+
+static int connect_tls(MediaConnection *session, const char *host, int timeout,
+                       char *diagnostic, size_t diagnostic_size)
+{
     struct in_addr address;
     int rc = psp_net_resolve(host, &address);
     if (rc < 0) {
         snprintf(diagnostic, diagnostic_size, "API DNS failed: 0x%08X", (unsigned int)rc);
         return rc;
     }
-    Connection connection = { .fd = psp_net_connect(address, 443) };
-    if (connection.fd < 0) {
-        snprintf(diagnostic, diagnostic_size, "API TCP connect failed: %d", connection.fd);
-        return connection.fd;
+    session->connection.fd = psp_net_connect(address, 443);
+    if (session->connection.fd < 0) {
+        snprintf(diagnostic, diagnostic_size, "API TCP connect failed: %d", session->connection.fd);
+        return session->connection.fd;
     }
 
-    mbedtls_ssl_config config;
-    mbedtls_x509_crt ca;
-    mbedtls_ctr_drbg_context drbg;
-    mbedtls_ssl_init(&connection.ssl);
-    mbedtls_ssl_config_init(&config);
-    mbedtls_x509_crt_init(&ca);
-    mbedtls_ctr_drbg_init(&drbg);
-    char request[4096];
+    mbedtls_ssl_init(&session->connection.ssl);
+    mbedtls_ssl_config_init(&session->config);
+    mbedtls_x509_crt_init(&session->ca);
+    mbedtls_ctr_drbg_init(&session->drbg);
 
     const char *phase = "TLS KIRK seed";
-    rc = mbedtls_ctr_drbg_seed(&drbg, psp_net_entropy, NULL, NULL, 0);
+    rc = mbedtls_ctr_drbg_seed(&session->drbg, psp_net_entropy, NULL, NULL, 0);
     if (rc != 0)
         goto tls_error;
     phase = "TLS trust store";
-    rc = mbedtls_x509_crt_parse(&ca, (const unsigned char *)hikari_api_ca_pem,
+    rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)hikari_api_ca_pem,
                                 strlen(hikari_api_ca_pem) + 1);
     if (rc != 0)
         goto tls_error;
 
+    if (session->connection.media) {
+        hikari_log("Video TLS host: %s", host);
+        rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)hikari_media_ca_pem,
+                                   strlen(hikari_media_ca_pem) + 1);
+        if (rc) goto tls_error;
+    }
     phase = "TLS setup";
-    rc = mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT,
+    rc = mbedtls_ssl_config_defaults(&session->config, MBEDTLS_SSL_IS_CLIENT,
                                       MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0)
         goto tls_error;
-    mbedtls_ssl_conf_min_version(&config, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
-    mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&config, &ca, NULL);
-    mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &drbg);
-    rc = mbedtls_ssl_setup(&connection.ssl, &config);
+    mbedtls_ssl_conf_min_version(&session->config, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+    mbedtls_ssl_conf_authmode(&session->config, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_ca_chain(&session->config, &session->ca, NULL);
+    mbedtls_ssl_conf_rng(&session->config, mbedtls_ctr_drbg_random, &session->drbg);
+    rc = mbedtls_ssl_setup(&session->connection.ssl, &session->config);
     if (rc == 0)
-        rc = mbedtls_ssl_set_hostname(&connection.ssl, host);
+        rc = mbedtls_ssl_set_hostname(&session->connection.ssl, host);
     if (rc != 0)
         goto tls_error;
-    mbedtls_ssl_set_bio(&connection.ssl, &connection, send_data, receive_data, NULL);
+    mbedtls_ssl_set_bio(&session->connection.ssl, &session->connection, send_data, receive_data, NULL);
     diagnostics_sample_heap();
 
     phase = "TLS handshake";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : TLS_TIMEOUT_US);
+    session->connection.deadline_us = sceKernelGetSystemTimeWide() + (timeout);
     do {
-        rc = mbedtls_ssl_handshake(&connection.ssl);
-    } while (retry_io(&connection, &rc));
+        rc = mbedtls_ssl_handshake(&session->connection.ssl);
+    } while (retry_io(&session->connection, &rc));
     if (rc != 0) {
+        if (session->connection.media) hikari_log("Video TLS state=%d", session->connection.ssl.state);
         if (rc == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
-            uint32_t flags = mbedtls_ssl_get_verify_result(&connection.ssl);
+            uint32_t flags = mbedtls_ssl_get_verify_result(&session->connection.ssl);
             snprintf(diagnostic, diagnostic_size, "TLS certificate rejected (flags 0x%08X)",
                      (unsigned int)flags);
-            goto done;
+            return rc;
         }
         goto tls_error;
     }
 
-    phase = "HTTPS request write";
+    return 0;
+tls_error: {
+        char details[96];
+        mbedtls_strerror(rc, details, sizeof(details));
+        snprintf(diagnostic, diagnostic_size, "%s: %s", phase, details);
+        if (rc >= 0)
+            rc = -EIO;
+    }
+    return rc;
+}
+
+static int write_request(Connection *connection, const char *request, size_t request_length)
+{
+    int rc;
+    size_t offset = 0;
+    while (offset < (size_t)request_length) {
+        do {
+            rc = mbedtls_ssl_write(&connection->ssl, (const unsigned char *)request + offset,
+                                   (size_t)request_length - offset);
+        } while (retry_io(connection, &rc));
+        if (rc <= 0)
+            return rc < 0 ? rc : -EIO;
+        offset += (size_t)rc;
+    }
+
+    return 0;
+}
+
+static int request_https(const char *host, const char *path, const char *form, int kind,
+                         HttpResponse *response, char *body, size_t capacity,
+                         char *diagnostic, size_t diagnostic_size)
+{
+    *response = (HttpResponse){0};
+
+    MediaConnection session = { .connection.fd = -1 };
+    Connection *connection = &session.connection;
+    int rc = connect_tls(&session, host, kind >= IMAGE ? ASSET_TIMEOUT_US : TLS_TIMEOUT_US,
+                         diagnostic, diagnostic_size);
+    if (rc) {
+        disconnect(&session);
+        return rc;
+    }
+    char request[4096];
+    const char *phase = "HTTPS request write";
     char content_headers[128] = "";
     size_t form_length = form != NULL ? strlen(form) : 0;
     if (form != NULL)
@@ -174,21 +263,12 @@ static int request_https(const char *host, const char *path, const char *form, i
         rc = -E2BIG;
         goto done;
     }
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
-    size_t offset = 0;
-    while (offset < (size_t)request_length) {
-        do {
-            rc = mbedtls_ssl_write(&connection.ssl, (const unsigned char *)request + offset,
-                                   (size_t)request_length - offset);
-        } while (retry_io(&connection, &rc));
-        if (rc <= 0)
-            goto tls_error;
-        offset += (size_t)rc;
-    }
-
+    connection->deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
+    rc = write_request(connection, request, request_length);
+    if (rc) goto tls_error;
     phase = "HTTPS response read";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
-    const char *message = http_read_response(read_https, &connection, response, body, capacity, &rc);
+    connection->deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
+    const char *message = http_read_response(read_https, connection, response, body, capacity, &rc);
     if (rc < 0)
         goto tls_error;
     if (message != NULL) {
@@ -209,11 +289,7 @@ tls_error: {
 done:
     diagnostics_sample_heap();
     mbedtls_platform_zeroize(request, sizeof(request));
-    sceNetInetClose(connection.fd);
-    mbedtls_ssl_free(&connection.ssl);
-    mbedtls_ssl_config_free(&config);
-    mbedtls_x509_crt_free(&ca);
-    mbedtls_ctr_drbg_free(&drbg);
+    disconnect(&session);
     return rc;
 }
 
@@ -266,4 +342,84 @@ int https_libria_page(const char *url, HttpResponse *response, char *body, size_
     }
     return request_https(host, url + 8 + sizeof(host) - 1, NULL, PROVIDER_PAGE,
                          response, body, capacity, diagnostic, diagnostic_size);
+}
+
+MediaConnection *https_media_create(void)
+{
+    MediaConnection *media = calloc(1, sizeof(*media));
+    if (media) { media->connection.fd = -1; media->connection.media = 1; }
+    return media;
+}
+
+void https_media_cancel(MediaConnection *media)
+{
+    atomic_store(&media->connection.cancelled, 1);
+}
+
+void https_media_set_interrupt(MediaConnection *media, int (*interrupt)(void *), void *context)
+{
+    media->connection.interrupt = interrupt;
+    media->connection.interrupt_context = context;
+}
+
+void https_media_destroy(MediaConnection *media)
+{
+    if (!media) return;
+    disconnect(media);
+    free(media);
+}
+
+int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *context, size_t limit,
+                    const HttpRange *range, HttpResponse *response)
+{
+    char diagnostic[160], host[256], request[1024], range_header[80] = "";
+    *response = (HttpResponse){0};
+    if (range && range->end == ULLONG_MAX)
+        snprintf(range_header, sizeof(range_header), "Range: bytes=%llu-\r\n", range->start);
+    else if (range)
+        snprintf(range_header, sizeof(range_header), "Range: bytes=%llu-%llu\r\n", range->start, range->end);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (interrupted(&media->connection)) return -1;
+        if (!playback_url_valid(url) || strchr(url, '#')) return -1;
+        const char *path = strchr(url + 8, '/');
+        size_t length = path - url - 8;
+        if (length >= sizeof(host)) return -1;
+        memcpy(host, url + 8, length);
+        host[length] = 0;
+        if (strcmp(host, media->host)) disconnect(media);
+        int reuse = media->connection.fd >= 0;
+        if (!reuse) {
+            if (connect_tls(media, host, TLS_TIMEOUT_US, diagnostic, sizeof(diagnostic))) {
+                hikari_log("Video TLS: %s", diagnostic);
+                disconnect(media);
+                if (!attempt) continue;
+                return -1;
+            }
+            strcpy(media->host, host);
+        }
+        int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s\r\n"
+                         "User-Agent: Hikari/0.3.0 (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
+                         "Connection: keep-alive\r\n%s\r\n", path, host, range_header);
+        if (n < 0 || n >= (int)sizeof(request)) return -1;
+        media->connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;
+        *response = (HttpResponse){0};
+        int rc = write_request(&media->connection, request, n);
+        const char *error = rc ? "write" : http_stream_response(read_https, &media->connection, response,
+                                                                sink, context, limit, range, &rc);
+        if (!response->reusable) disconnect(media);
+        if (error) {
+            if (reuse && !response->status) continue;
+            hikari_log("Video HTTP: %s (%d)", error, rc);
+            return -1;
+        }
+        if (response->status == (range ? 206 : 200)) return 0;
+        if (response->status < 300 || response->status >= 400 || !response->location[0]) {
+            hikari_log("Video HTTP status %d", response->status);
+            return -1;
+        }
+        char redirected[VIDEO_URL_SIZE];
+        if (media_resolve(url, response->location, redirected)) return -1;
+        strcpy(url, redirected);
+    }
+    return -1;
 }

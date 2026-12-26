@@ -37,6 +37,7 @@ unsigned int utf8_next(const unsigned char **text);
 void utf8_copy(char *out, size_t capacity, const char *text);
 int token_valid(const char *token);
 int token_file_read(const char *executable, char token[TOKEN_CAPACITY]);
+int token_file_logout(const char *executable);
 int token_file_save(const char *executable, const char *token);
 /* Single-threaded bounded parser allocator; freed allocations are wiped. */
 void api_json_init(void);
@@ -46,6 +47,7 @@ int api_code(const cJSON *root, int *code);
 int api_login_token(const cJSON *root, char token[TOKEN_CAPACITY]);
 int api_catalog(const cJSON *root, Catalog *catalog);
 int api_profile(const cJSON *root, Profile *profile);
+int api_profile_search_id(const cJSON *root, const char *login);
 int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_next, int *total);
 int api_release_details(const cJSON *root, int expected_id, ReleaseDetails *details);
 int api_release_comment(const cJSON *root, size_t index, ReleaseComment *comment);

@@ -1,7 +1,9 @@
 #include "api.h"
 #include "http_response.h"
 #include "playback.h"
-#include "tilefinch_media.h"
+#include "native_hls.h"
+#include "native_ts.h"
+#include "native_avc.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +37,45 @@ static void http_case(const char *data, size_t capacity, const char *expected, i
             assert(response.length == strlen(expected));
             assert(!memcmp(body, expected, response.length));
         } else assert(message || io < 0);
+    }
+}
+
+static int capture_bytes(void *context, const unsigned char *bytes, size_t size)
+{
+    char **cursor = context;
+    memcpy(*cursor, bytes, size);
+    *cursor += size;
+    return 0;
+}
+
+static void http_range_tests(void)
+{
+    static const char good[] = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/7\r\n"
+                               "Content-Length: 3\r\n\r\nabc";
+    static const char ignored[] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz";
+    static const char bad[] = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/7\r\n"
+                              "Content-Length: 3\r\n\r\nxyz";
+    static const char incomplete[] = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/7\r\n"
+                                     "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n";
+    const HttpRange range = { 4, 10 };
+    const char *responses[] = { good, ignored, bad, incomplete };
+    for (size_t i = 0; i < sizeof(responses) / sizeof(*responses); ++i) {
+        const char *text = responses[i];
+        Input input = { text, strlen(text), 0, 3, 0 };
+        HttpResponse response;
+        char data[4] = "", *cursor = data;
+        int io;
+        const char *message = http_stream_response(read_input, &input, &response, capture_bytes,
+                                                   &cursor, 3, &range, &io);
+        if (i == 0) {
+            assert(!message && !io && response.status == 206 && response.total == 7);
+            assert(response.length == 3 && !strcmp(data, "abc"));
+        } else if (i == 1) {
+            assert(!message && !response.reusable && cursor == data);
+        } else {
+            assert(message && !response.reusable);
+            if (i == 2) assert(cursor == data);
+        }
     }
 }
 static cJSON *parse(const char *text) { return api_json_parse(text, strlen(text)); }
@@ -104,6 +145,11 @@ static void json_tests(void)
     root = parse("{\"code\":0,\"rating_score\":6,\"is_sponsor\":true}");
     assert(api_profile(root, &profile) == 0 && profile.rating == 6 && profile.sponsor);
     assert(profile.id == 14 && !strcmp(profile.login, "Тест"));
+    cJSON_Delete(root);
+    root = parse("{\"code\":0,\"content\":[{\"id\":3,\"login\":\"Тест2\"},"
+                 "{\"id\":14,\"login\":\"Тест\"}]}");
+    assert(api_profile_search_id(root, "Тест") == 14);
+    assert(api_profile_search_id(root, "Тес") == 0);
     cJSON_Delete(root);
     root = parse("{\"code\":0,\"profile\":{\"id\":14,\"login\":\"⫸ ◤⪔﹄⪓』\",\"rating_score\":10,\"is_sponsor\":false}}");
     assert(api_profile(root, &profile) == 0 && profile.rating == 10 && !profile.sponsor);
@@ -194,13 +240,14 @@ static void file_tests(void)
     assert(mkdir(path, 0700) == 0);
     assert(token_file_read(executable, token) == TOKEN_FILE_IO);
     assert(token_file_save(executable, "valid") < 0);
-    rmdir(path); rmdir(config); rmdir(dir);
+    rmdir(path);
+    assert(!token_file_save(executable, "newtoken"));
+    assert(!rename(path, backup));
+    assert(!token_file_logout(executable));
+    assert(token_file_read(executable, token) == TOKEN_FILE_MISSING);
+    assert(!token_file_logout(executable));
+    rmdir(config); rmdir(dir);
 }
-static uint32_t little_u32(const unsigned char *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
 static void video_tests(void)
 {
     const char *page = "file:[{\"id\":\"s1\",\"file\":\"[480p]//cache.libria.fun/wrong.m3u8\"},"
@@ -212,21 +259,47 @@ static void video_tests(void)
     assert(!playback_url_valid("https://user@cache.libria.fun/file.m3u8"));
     assert(!playback_media_url("https://cache.libria.fun/page?file=.m3u8"));
 
-    char html[TF_HTML_CAPACITY];
-    unsigned char index[TF_INDEX_CAPACITY];
-    size_t size;
-    int length = tilefinch_media_document("https://cache.libria.fun/low.m3u8?a=1&b=2", html, index, &size);
-    assert(length > 0 && (size_t)length == strlen(html));
-    assert(strstr(html, "<video controls") && strstr(html, "?a=1&amp;b=2\""));
-    assert(!memcmp(index, "TFOFF01", 8) && little_u32(index + 8) == 5 && little_u32(index + 12) == 1);
-    assert(little_u32(index + 20) == 1 && little_u32(index + 28) == 4 && little_u32(index + 32) == (uint32_t)length);
-    assert(little_u32(index + 128) == strlen("Hikari video"));
-    assert(size == 128 + 4 + strlen("Hikari video") + 4 + strlen(TF_STARTUP_URL) + 8);
-    assert(tilefinch_media_document("https://site.example/player.html", html, index, &size) == -1);
+    NativeHlsPlaylist list;
+    char master[] = "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=600000\r\nhi.m3u8\r\n"
+                    "#EXT-X-STREAM-INF:BANDWIDTH=200000\r\n../low.m3u8\r\n";
+    assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8?x=/a", master, url) == 1);
+    assert(!strcmp(url, "https://cdn.example/low.m3u8"));
+    char body[] = "#EXTM3U\r\n\r\n#EXTINF:2.510,\r\n/a.ts\r\n#EXTINF:3,\r\npart.ts\r\n#EXT-X-ENDLIST";
+    assert(!native_hls_parse(&list, "https://cdn.example/path/main.m3u8?x=/a", body, url));
+    assert(list.duration == 5510 && native_hls_seek(&list, 3000) == 2510);
+    unsigned ms;
+    assert(native_hls_next(&list, url, &ms) == 1 && ms == 3000);
+    assert(!strcmp(url, "https://cdn.example/path/part.ts"));
+    assert(native_hls_next(&list, url, &ms) == 0);
+    char encrypted[] = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:3,\na.ts\n#EXT-X-ENDLIST\n";
+    assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", encrypted, url) < 0);
+    char empty[] = "#EXTM3U";
+    assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", empty, url) < 0);
+
+}
+
+static void demux_tests(void)
+{
+    static unsigned char video[VIDEO_LIMIT], audio[AUDIO_LIMIT];
+    NativeTsDemux ts;
+    unsigned char packet[TS_PACKET] = {0};
+    native_ts_init(&ts, video, audio, NULL, NULL);
+    assert(!native_ts_consume(&ts, packet, 17));
+    assert(native_ts_finish(&ts) < 0);
+    assert(native_ts_consume(&ts, packet + 17, sizeof(packet) - 17) < 0);
+
+    AvcFrame frame = { .packet = video, .sps_size = 1, .pps_size = 1 };
+    static const unsigned char idr[] = {0, 0, 1, 0x65, 0x88};
+    static const unsigned char expected[] = {0, 0, 0, 2, 0x65, 0x88};
+    assert(!avc_sample(&frame, idr, sizeof(idr), 0));
+    assert(frame.key && frame.size == sizeof(expected) && !memcmp(video, expected, frame.size));
+    assert(avc_sample(&frame, expected, sizeof(expected) - 1, 4) < 0);
 }
 
 int main(void)
 {
+    http_range_tests();
+    demux_tests();
     api_json_init();
     http_case("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 5, "hello", 0);
     http_case("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3;x=y\r\nllo\r\n0\r\nX-T: yes\r\n\r\n", 5, "hello", 0);
@@ -244,6 +317,6 @@ int main(void)
     assert(!strcmp(encoded, "a%20%26%3D%25%2B%D1%8F"));
     assert(url_encode("&", encoded, 3) < 0);
     json_tests(); file_tests(); video_tests();
-    puts("All HTTP, JSON, URL encoding, token-file and video handoff tests passed.");
+    puts("All HTTP, JSON, URL encoding, token-file and native media tests passed.");
     return 0;
 }

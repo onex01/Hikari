@@ -32,14 +32,14 @@ static const unsigned int sections[] = { 0, DISCOVER_RECOMMENDED, DISCOVER_WATCH
 static unsigned int __attribute__((aligned(16))) display_list[4096];
 static Catalog library, search_results, more_results;
 enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK, VIDEO, DETAIL_TABS };
-enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_DEBUG, SET_EXIT, OPTIONS_COUNT };
+enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_DEBUG, SET_LOGOUT, SET_EXIT, OPTIONS_COUNT };
 
 typedef struct { unsigned int color; short x, y, z, padding; } Vertex;
 typedef struct { int status, page, next, total; size_t selected; } Page;
 typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
-    int fullscreen, debug, video_status;
+    int fullscreen, debug, video_status, confirm_logout;
     Playback video;
     size_t screenshot, comment;
     const char *description, *description_next;
@@ -192,22 +192,20 @@ static void render_video(View *view)
     static const char *const en[] = { "Dub", "Source", "Episode", "Player" };
     ui_font_text(25, 97, 430, 0, accent, TR(ru[video->level], en[video->level]));
     if (video->level == VIDEO_PLAYER) {
-        ui_font_text(25, 121, 420, 0, video->player == PLAYER_TILEFINCH ? accent : white,
-                     TR("Tilefinch — внешний плеер (эксперимент)", "Tilefinch — external player (experimental)"));
-        ui_font_text(25, 146, 420, 0, video->player == PLAYER_PROVIDER ? accent : white,
-                     TR("Страница источника — Tilefinch", "Provider page — Tilefinch"));
+        ui_font_text(25, 121, 420, 0, accent,
+                     TR("Нативный плеер Hikari", "Hikari native player"));
         const char *message = "";
         switch (view->video_status) {
         case -1: message = TR("Открываем выбранный источник…", "Opening the selected source…"); break;
         case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
-        case VIDEO_PLAYER_MISSING: message = TR("Не найден активный слот Tilefinch",
-                                                "Active Tilefinch slot not found"); break;
-        case VIDEO_CONFIG_ERROR: message = TR("Не удалось подготовить настройки Tilefinch", "Could not prepare Tilefinch configuration"); break;
-        case VIDEO_LAUNCH_ERROR: message = TR("Не удалось запустить выбранный плеер", "Could not launch the selected player"); break;
+        case VIDEO_PLAYER_MISSING: message = TR("Нативный видеоплеер недоступен",
+                                                 "Native video player unavailable"); break;
+        case VIDEO_CONFIG_ERROR: message = TR("Не удалось сохранить позицию серии", "Could not save episode progress"); break;
+        case VIDEO_LAUNCH_ERROR: message = TR("Не удалось воспроизвести поток", "Could not play the stream"); break;
         }
         ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
-            TR("В Tilefinch выберите видео и нажмите X. Позиция сохраняется для прямого потока.",
-               "Select the video in Tilefinch and press X. Progress is saved for direct streams."));
+            TR("X: пауза  ←/→: перемотка  O: назад. Позиция сохраняется на PSP.",
+               "X: pause  Left/right: seek  O: back. Position is saved on PSP."));
     } else if (view->video_status == LOADING) {
         ui_font_text(25, 125, 420, 0, white, TR("Загрузка…", "Loading…"));
     } else if (video->count <= 0) {
@@ -365,14 +363,17 @@ static void render(View *view, const Profile *profile, const char *version, cons
         const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
                                view->settings->language == LANGUAGE_RUSSIAN ? "Русский" : "English";
         const char *yes = TR("Вкл.", "On"), *no = TR("Выкл.", "Off");
-        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "" };
-        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Debug: память и ресурсы", "Закрыть Hikari" };
-        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Debug: memory and resources", "Close Hikari" };
+        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "", "" };
+        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Debug: память и ресурсы", "Выйти из аккаунта", "Закрыть Hikari" };
+        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Debug: memory and resources", "Sign out", "Close Hikari" };
         for (int i = 0; i < OPTIONS_COUNT; ++i) {
-            ui_font_text(25, 96 + i * 24, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
-            ui_font_text(290, 96 + i * 24, 140, 0, muted, values[i]);
+            ui_font_text(25, 91 + i * 21, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
+            ui_font_text(290, 91 + i * 21, 140, 0, muted, values[i]);
         }
-        if (view->notice) ui_font_text(25, 213, 430, 0, accent, TR("Настройки не записаны", "Could not save settings"));
+        if (view->confirm_logout) ui_font_text(25, 218, 430, 0, accent,
+            TR("Удалить сеанс на PSP? X: выйти  O: отмена", "Remove session on PSP? X: sign out  O: cancel"));
+        else if (view->notice) ui_font_text(25, 218, 430, 0, accent, view->notice < 0 ?
+            TR("Не удалось удалить сеанс", "Could not remove session") : TR("Настройки не записаны", "Could not save settings"));
         footer = TR("L/R: раздел  Вверх/вниз: выбор  X: изменить или закрыть", "L/R: tab  Up/down: select  X: change or close");
     } else if (view->tab == ACCOUNT) {
         ui_font_text(26, 100, 420, 1, white, profile->login[0] ? profile->login : TR("Мой профиль", "My profile"));
@@ -397,7 +398,7 @@ static void render(View *view, const Profile *profile, const char *version, cons
         }
         ui_font_text(26, 214, 430, 0, accent, TR("X  Мои списки", "X  My lists"));
         if (view->notice < 0) ui_font_text(174, 214, 280, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
-        else if (profile->id <= 0) ui_font_text(174, 214, 280, 0, muted, TR("SELECT: привязать ID профиля", "SELECT: link profile ID"));
+        else ui_font_text(174, 214, 280, 0, muted, TR("SELECT: ввести ID профиля", "SELECT: enter profile ID"));
         footer = TR("L/R: раздел  X: мои списки  △: обновить статистику", "L/R: tab  X: my lists  △: refresh stats");
     } else if (page && page->status != LOADED) {
         const char *message = page->status == LOADING ? TR("Загрузка…", "Loading…") : page->status == FAILED ?
@@ -439,9 +440,10 @@ static void render(View *view, const Profile *profile, const char *version, cons
 
 static void update_profile_counts(Profile *profile, const char *token, const CatalogActions *actions)
 {
-    if (profile->id > 0 && actions->profile(token, profile->id, profile) == 0) return;
+    if (profile->id > 0) actions->profile(token, profile->id, profile);
     for (int i = 0; i <= FAVORITES; ++i) {
         int *count = i == FAVORITES ? &profile->favorites : &profile->counts[i];
+        if (*count >= 0) continue;
         int next, total;
         if (actions->page(token, (enum LibraryList)i, 0, NULL, &more_results, &next, &total) == 0) {
             if (total >= 0) *count = total;
@@ -455,11 +457,12 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
 {
     if (ui_font_init() != 0) return -1;
     static View view;
+    memset(&view, 0, sizeof(view));
     view.log_status = log_status;
     view.settings = settings;
     const Release *items[CATALOG_LIMIT];
     unsigned int previous = 0xffffffffu;
-    int stats_requested = 0, settings_from = DISCOVER;
+    int stats_requested = 0, settings_from = DISCOVER, result = 0;
     init_display(&view);
     for (;;) {
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
@@ -519,6 +522,17 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 idle_frames = 0;
                 render(&view, profile, version, items, count, *selected, page, source);
             }
+        }
+        if (view.confirm_logout) {
+            if (pressed & PSP_CTRL_CROSS) {
+                if (token_file_logout(settings->executable) == 0) {
+                    result = UI_LOGOUT;
+                    break;
+                }
+                view.notice = -1;
+            }
+            view.confirm_logout = 0;
+            continue;
         }
         if ((previous & (PSP_CTRL_START | PSP_CTRL_SELECT)) == (PSP_CTRL_START | PSP_CTRL_SELECT)) {
             view.debug = !view.debug;
@@ -581,7 +595,12 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         render(&view, profile, version, items, count, *selected, page, source);
                         view.video_status = actions->video_url(token, video, url);
                         if (view.video_status == VIDEO_OK) {
+                            artwork_stop();
                             view.video_status = actions->video_launch(url, video);
+                            artwork_start(settings->executable);
+                            playback_progress(settings->executable, video, profile->id);
+                            sceGuTerm();
+                            init_display(&view);
                             previous = 0xffffffffu;
                         }
                         secret_clear(url, sizeof(url));
@@ -659,6 +678,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             if (pressed & PSP_CTRL_DOWN) view.option = (view.option + 1) % OPTIONS_COUNT;
             if (pressed & PSP_CTRL_CROSS) {
                 if (view.option == SET_EXIT) break;
+                if (view.option == SET_LOGOUT) { view.confirm_logout = 1; view.notice = 0; continue; }
                 if (view.option == SET_DEBUG) { view.debug = 1; view.notice = 0; continue; }
                 if (view.option == SET_LANGUAGE) settings->language = (settings->language + 1) % 3;
                 if (view.option == SET_POSTERS) settings->list_posters = !settings->list_posters;
@@ -676,6 +696,8 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     if (end != id_text && !*end && id > 0 && id <= INT_MAX && actions->profile(token, (int)id, profile) == 0) {
                         profile_id_save(settings->executable, token, profile->id);
                         view.library = (Page){0};
+                        view.more = (Page){0};
+                        update_profile_counts(profile, token, actions);
                         view.notice = 1;
                     } else view.notice = -1;
                 }
@@ -684,6 +706,8 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
             if (pressed & PSP_CTRL_TRIANGLE) {
                 view.more = (Page){0};
+                profile->favorites = -1;
+                for (int i = 0; i < 5; ++i) profile->counts[i] = -1;
                 update_profile_counts(profile, token, actions);
             }
         } else if (view.tab == FIND && ((pressed & PSP_CTRL_SELECT) ||
@@ -744,5 +768,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         }
     }
     sceGuTerm();
-    return 0;
+    if (result == UI_LOGOUT) {
+        secret_clear(&view, sizeof(view));
+        secret_clear(&library, sizeof(library));
+        secret_clear(&search_results, sizeof(search_results));
+        secret_clear(&more_results, sizeof(more_results));
+    }
+    return result;
 }

@@ -3,6 +3,9 @@
 ## Сборка
 
 Зависимости: GNU Make, PSPDEV с PSPSDK, mbedTLS 2.28, cJSON, FreeType и libjpeg-turbo.
+Для первой сборки также нужны `curl`, `sha256sum` и `tar` с поддержкой XZ:
+сборка загружает FFmpeg 6.1.2, сверяет контрольную сумму и статически
+компонует декодер H.264 и демультиплексор MP4 в приложение.
 Шрифты встраиваются в EBOOT из `assets/fonts/`. Проверенная
 конфигурация: PSPDEV `v20261203`, GCC `15.2.0`, mbedTLS `2.28.10`.
 `psp-config` ищется в `PATH` либо в `$(PSPDEV)/bin`.
@@ -35,7 +38,6 @@ make -j4 PSPDEV=/path/to/pspdev WIFI_PROFILE=2
 | `config/profile.txt` | ID профиля, связанный с отпечатком текущего токена |
 | `settings.ini` | Язык интерфейса, постеры в списках (`list_posters`) и показ спойлеров |
 | `cache/artwork/` | До 96 записей с оригиналами JPEG; до 72 МиБ полезных данных |
-| `cache/tilefinch/` | Изолированная копия установленного плеера и временная страница выбранной серии |
 | `hikari.log` | Журнал запусков: сеть, этапы OSK, статусы HTTP/API и пик JSON-выделений |
 | `progress/` | Локальные отметки серий и время просмотра |
 
@@ -44,26 +46,7 @@ make -j4 PSPDEV=/path/to/pspdev WIFI_PROFILE=2
 закрывает активную сессию. Файлы `.tmp` и `.bak` используются при замене
 токена и исключены из Git. Пароли, токены и тела HTTP-ответов не журналируются.
 
-## Tilefinch и USB-отладка
-
-Для автоматического сохранения позиции используйте Tilefinch `62e2360`.
-Из корня чистой копии Tilefinch, задав `HIKARI` и `PSPDEV` абсолютными путями:
-
-```sh
-export PATH="$PSPDEV/bin:$PATH"
-git apply "$HIKARI/tools/tilefinch/hikari.patch"
-cp "$HIKARI/tools/tilefinch/hikari_progress.h" src/
-sh scripts/fetch-psp-transport-deps.sh
-cmake --preset psp -B build-preset-psp-validation -DTILEFINCH_PSP_VALIDATION_LOG=ON \
-  -DPSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE=6340000
-cmake --build build-preset-psp-validation -j8 --target psp-browser-script
-```
-
-Это экспериментальная сборка: секция `.text` на 4520 байт больше обычного
-лимита отладки Tilefinch. Скопируйте из каталога сборки `EBOOT.PBP`, `roots.pem`, `fonts/`, `tilefinch-wasm.prx`
-и `tilefinch-voice.prx` в `Hikari/cache/tilefinch/`. После копирования создайте
-там `hikari-player.txt`. Диагностика плеера пишется в `tilefinch-validation.txt`
-и может содержать URL потоков. Обычный выход из этой сборки возвращает в Hikari.
+## USB-отладка
 
 Для USB-консоли запустите PSPLink из меню игр, выйдя из режима USB-накопителя.
 На ПК откройте два терминала из каталога сборки Hikari:
@@ -84,11 +67,16 @@ cmake --build build-preset-psp-validation -j8 --target psp-browser-script
 ASan/UBSan. Для хостовой библиотеки cJSON вне стандартного пути скрипта
 используется `CJSON_LIB=/path/to/libcjson.so`; SDK задаётся через `PSPDEV`.
 
+Исходный архив FFmpeg и собранные статические библиотеки находятся в
+`build/ffmpeg/`; лицензионные условия FFmpeg и текст LGPL 2.1 — в файлах
+`LICENSE.md` и `COPYING.LGPLv2.1` в этом архиве. Для пересборки с изменённым
+FFmpeg замените библиотеки из `build/ffmpeg/ffmpeg-6.1.2/` и снова запустите `make`.
+
 На PSP‑3000 с ARK для `v0.3.1` подтверждены Wi-Fi-профиль №2, NTP, два диалога
 OSK со штатным завершением, HTTP 200 / API `code:0` для входа и каталога,
 и сохранённый журнал. Зафиксированный пик выделений cJSON — 662 131 байт.
 Замер не включает HTTP-буфер, TLS и остальные структуры приложения.
 Журнал PSP для `dev.3` подтверждает чтение сохранённого токена, получение
 каталога и запросы к спискам. Для текущей `0.3.0` дополнительно проверяются
-выбор плейлиста Libria и формат страницы передачи в Tilefinch. Воспроизведение
+выбор плейлиста Libria, разбор HLS и очистка локальной сессии. Воспроизведение
 на устройстве не входит в хостовые тесты.

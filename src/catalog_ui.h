@@ -19,6 +19,7 @@ typedef struct {
     int (*video_launch)(const char *url, const Playback *video);
 } CatalogActions;
 
+enum { UI_LOGOUT = 1 };
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
                    const char *token, Settings *settings, const CatalogActions *actions);
 int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt);

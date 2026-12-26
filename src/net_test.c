@@ -23,7 +23,6 @@ PSP_HEAP_SIZE_KB(12288);
 #define HIKARI_VERSION "0.3.0"
 static Settings settings;
 static int active_profile_id;
-static int network_profile;
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -168,6 +167,31 @@ done:
     return rc;
 }
 
+static void resolve_profile(const char *token, Profile *profile)
+{
+    cJSON *root = authenticated_request("Own login", "/profile/preference/login/info", token, "", 1, 0);
+    Profile candidate = *profile;
+    int rc = api_profile(root, &candidate);
+    cJSON_Delete(root);
+    if (rc || !candidate.login[0]) return;
+    if (candidate.id > 0) {
+        fetch_profile(token, candidate.id, profile);
+        return;
+    }
+    cJSON *query = cJSON_CreateObject();
+    char *body = NULL;
+    if (query && cJSON_AddStringToObject(query, "query", candidate.login) &&
+        cJSON_AddNumberToObject(query, "searchBy", 0)) body = cJSON_PrintUnformatted(query);
+    cJSON_Delete(query);
+    if (!body) return;
+    root = authenticated_request("Find own profile", "/search/profiles/0", token, body, 1, 1);
+    secret_clear(body, strlen(body));
+    cJSON_free(body);
+    int id = api_profile_search_id(root, candidate.login);
+    cJSON_Delete(root);
+    if (id > 0) fetch_profile(token, id, profile);
+}
+
 static int load_catalog(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)
 {
     static const char *const file_messages[] = {
@@ -177,7 +201,10 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
     int file = token_file_read(executable, token);
     report("%s", file_messages[file]);
     int authenticated = file == TOKEN_FILE_OK && check_token(token, profile) == 0;
-    if (authenticated && profile->id <= 0) profile->id = profile_id_load(executable, token);
+    if (authenticated && profile->id <= 0) {
+        int saved_id = profile_id_load(executable, token);
+        if (saved_id > 0) fetch_profile(token, saved_id, profile);
+    }
     if (!authenticated) {
         if (file == TOKEN_FILE_OK) report("Token rejected or verification unavailable.");
         secret_clear(token, TOKEN_CAPACITY);
@@ -198,13 +225,14 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         }
     }
     if (!authenticated) return -1;
-    active_profile_id = profile->id;
+    if (profile->id <= 0) resolve_profile(token, profile);
     report("Login verified.");
     startup_screen(&settings, "Загружаем обзор", "Loading discovery", 0);
     if (profile->id > 0) {
-        fetch_profile(token, profile->id, profile);
+        if (active_profile_id != profile->id) fetch_profile(token, profile->id, profile);
         profile_id_save(executable, token, profile->id);
     }
+    active_profile_id = profile->id;
     cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, 0);
     int code;
     if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
@@ -253,9 +281,6 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
         snprintf(route, sizeof(route), "/favorite/all/%d?sort=1&filter_announce=0", page);
     } else if (list == HISTORY) {
         snprintf(route, sizeof(route), "/history/%d", page);
-    } else if (active_profile_id > 0) {
-        snprintf(route, sizeof(route), "/profile/list/all/%d/%d/%d?sort=1&filter_announce=0",
-                 active_profile_id, list + 1, page);
     } else {
         snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0", list + 1, page);
     }
@@ -270,12 +295,6 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     /* /filter reports the size of this page as total_count, even on later pages. */
     if (rc == 0 && list == MORE_RELEASES) *has_next = catalog->count >= 25;
     cJSON_Delete(root);
-    if (list < FAVORITES && active_profile_id > 0 && rc != 0) {
-        snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0", list + 1, page);
-        root = authenticated_request("Own bookmarks", route, token, NULL, 1, 0);
-        rc = api_catalog_page(root, catalog, page, has_next, total);
-        cJSON_Delete(root);
-    }
     if (rc == 0) hikari_log("%s: %u releases, next=%d", stage, (unsigned int)catalog->count, *has_next);
     hikari_log_sync();
     return rc;
@@ -370,7 +389,7 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
     if (valid) strcpy(provider, link->valuestring);
     cJSON_Delete(root);
     if (!valid) return VIDEO_SOURCE_ERROR;
-    if (video->player == PLAYER_TILEFINCH && !strncmp(provider, "https://anixart.libria.fun/", sizeof("https://anixart.libria.fun/") - 1)) {
+    if (!strncmp(provider, "https://anixart.libria.fun/", sizeof("https://anixart.libria.fun/") - 1)) {
         enum { PAGE_LIMIT = 128 * 1024 };
         char *body = malloc(PAGE_LIMIT + 1);
         if (!body) return VIDEO_SOURCE_ERROR;
@@ -386,7 +405,7 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
         } else free(body);
         return VIDEO_SOURCE_ERROR;
     }
-    if (video->player == PLAYER_TILEFINCH && !playback_media_url(provider)) return VIDEO_SOURCE_ERROR;
+    if (!playback_media_url(provider)) return VIDEO_SOURCE_ERROR;
     strcpy(url, provider);
     return VIDEO_OK;
 }
@@ -396,7 +415,7 @@ static int launch_video(const char *url, const Playback *video)
     hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
-    return playback_launch_tilefinch(settings.executable, url, network_profile, video, active_profile_id);
+    return playback_launch_native(settings.executable, url, video, active_profile_id);
 }
 
 static int run_session(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)
@@ -444,7 +463,6 @@ int main(int argc, char *argv[])
 {
     const char *executable = argc > 0 ? argv[0] : NULL;
     settings_load(&settings, executable);
-    playback_restore_tilefinch(executable);
     api_json_init();
     int log_status = hikari_log_open(executable);
     SceUID thread = sceKernelCreateThread("Hikari Exit", exit_thread, 0x11, 0x1000, 0, NULL);
@@ -464,7 +482,6 @@ int main(int argc, char *argv[])
     const char *stage;
     int selected_profile;
     int rc = psp_net_start(HIKARI_WIFI_PROFILE, &selected_profile, &stage);
-    network_profile = selected_profile > 0 ? selected_profile : HIKARI_WIFI_PROFILE;
     if (selected_profile != 0)
         report("Selected Wi-Fi profile: %d", selected_profile);
     if (rc < 0) {
@@ -473,13 +490,21 @@ int main(int argc, char *argv[])
             report("Create a profile in Network Settings / Infrastructure.");
     } else {
         report("Wi-Fi connected (GOT_IP)");
-        if (run_session(executable, &catalog, token, &profile) == 0) {
+        int session = run_session(executable, &catalog, token, &profile);
+        while (session == 0) {
             const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile,
                                              video_choices, video_url, launch_video };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
             artwork_stop();
             if (ui_status < 0) report("Could not initialize the UI font.");
+            if (ui_status != UI_LOGOUT) break;
+            secret_clear(token, sizeof(token));
+            secret_clear(&catalog, sizeof(catalog));
+            active_profile_id = 0;
+            profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+            ui_status = 0;
+            session = load_catalog(executable, &catalog, token, &profile);
         }
         psp_net_stop();
     }
