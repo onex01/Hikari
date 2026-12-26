@@ -46,7 +46,7 @@ struct Decoder {
     short pcm[2304] __attribute__((aligned(64)));
     short output[2][3328] __attribute__((aligned(64)));
     short audio_tail[128];
-    unsigned output_index, sample_credit, tail_samples;
+    unsigned output_index, output_samples, sample_credit, tail_samples;
     void *audio_memory;
 };
 
@@ -299,6 +299,7 @@ int decoder_audio(Decoder *d, const unsigned char *data, size_t size, int rate, 
         if (rate != 44100 && rate != 48000 && rate != 32000) return -1;
         d->channel = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, samples, PSP_AUDIO_FORMAT_STEREO);
         if (d->channel < 0) { hikari_log("Audio reserve: %08X", d->channel); return -1; }
+        d->output_samples = samples;
         d->codec = codec;
         d->rate = rate;
         hikari_log("Audio: codec=%04X rate=%d workspace=%u channel=%d", codec, rate, (unsigned)a[4], d->channel);
@@ -336,14 +337,15 @@ int decoder_audio(Decoder *d, const unsigned char *data, size_t size, int rate, 
     unsigned output_samples = count & ~63u;
     d->tail_samples = count - output_samples;
     memcpy(d->audio_tail, pcm + 2 * output_samples, d->tail_samples * 4);
-    uint64_t deadline = sceKernelGetSystemTimeWide() + 100000;
-    while ((rc = sceAudioGetChannelRestLen(d->channel)) > 0) {
-        if ((uint64_t)sceKernelGetSystemTimeWide() >= deadline) return -1;
-        sceKernelDelayThread(1000);
+    if (output_samples != d->output_samples) {
+        rc = sceAudioSetChannelDataLen(d->channel, output_samples);
+        if (rc < 0) { hikari_log("Audio output size: %08X", rc); return -1; }
+        d->output_samples = output_samples;
     }
-    if (rc < 0 || sceAudioSetChannelDataLen(d->channel, output_samples) < 0) return -1;
     sceKernelDcacheWritebackRange(pcm, output_samples * 4);
-    rc = sceAudioOutput(d->channel, 0x8000, pcm);
-    if (rc >= 0) d->output_index ^= 1;
-    return rc < 0 ? -1 : 0;
+    /* Let the firmware wait for a free output slot; polling the rest length can stall. */
+    rc = sceAudioOutputBlocking(d->channel, 0x8000, pcm);
+    if (rc < 0) { hikari_log("Audio output: %08X", rc); return -1; }
+    d->output_index ^= 1;
+    return 0;
 }
