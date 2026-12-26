@@ -10,5 +10,12 @@ if [ ! -f "$dependency" ]; then
     mv "$dependency.tmp" "$dependency"
 fi
 echo "$sha  $dependency" | sha256sum -c -
-"${GRADLE:-gradle}" -p tools/hub-android --no-daemon assembleDebug "$@"
-cp tools/hub-android/build/outputs/apk/debug/hikari-home-hub-debug.apk "build/hub/Hikari-Hub-$(cat VERSION)-android.apk"
+if [ -n "${ANDROID_KEYSTORE:-}" ]; then
+    variant=release
+    task=assembleRelease
+else
+    variant=debug
+    task=assembleDebug
+fi
+"${GRADLE:-gradle}" -p tools/hub-android --no-daemon "$task" "$@"
+cp "tools/hub-android/build/outputs/apk/$variant/hikari-home-hub-$variant.apk" "build/hub/Hikari-Hub-$(cat VERSION)-android.apk"

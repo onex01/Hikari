@@ -7,10 +7,25 @@ def repository = rootDir.parentFile.parentFile
 def hubVersion = new File(repository, 'VERSION').text.trim()
 def pythonSources = layout.buildDirectory.dir('generated/hub-python')
 def ffmpegKit = new File(repository, 'build/hub-deps/ffmpeg-kit-https-gpl.aar')
+def releaseKeystore = System.getenv('ANDROID_KEYSTORE')
+if (releaseKeystore && ['ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD'].any { !System.getenv(it) }) {
+    throw new GradleException('Set all Android release signing credentials.')
+}
 
 android {
     namespace 'app.hikari.hub'
     compileSdk 36
+    if (releaseKeystore) {
+        signingConfigs {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.release
+    }
     defaultConfig {
         applicationId 'app.hikari.hub'
         minSdk 24
