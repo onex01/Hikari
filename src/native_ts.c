@@ -42,7 +42,8 @@ static int table(NativeTsDemux *ts, int pid, const unsigned char *data, size_t s
         }
         i += 5 + (word(data + i + 3) & 4095);
     }
-    return i == end && ts->video.pid >= 0 ? 0 : -1;
+    if (i != end) return -1;
+    return ts->video.pid < 0 ? TS_UNSUPPORTED : 0;
 }
 
 static int flush(NativeTsDemux *ts, Pes *pes)
@@ -102,7 +103,8 @@ int native_ts_consume(NativeTsDemux *ts, const unsigned char *data, size_t size)
         size -= n;
         if (ts->partial == TS_PACKET) {
             ts->partial = 0;
-            if (consume_packet(ts, ts->packet)) return -1;
+            int rc = consume_packet(ts, ts->packet);
+            if (rc) return rc;
         }
     }
     return 0;

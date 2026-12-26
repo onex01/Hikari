@@ -110,7 +110,7 @@ static int open_video(Decoder *d, AvcFrame *f)
     d->width = f->width;
     d->height = f->height;
     d->stride = d->width <= 512 ? 512 : STRIDE;
-    if (f->profile == 100 || f->height > 368 || (wide && f->profile == 66)) {
+    if (!avc_frame_hardware_supported(f)) {
         d->software = software_open(f);
         d->surface = memalign(64, d->stride * d->height * 2);
         return d->software && d->surface ? 0 : -1;

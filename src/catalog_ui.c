@@ -196,12 +196,17 @@ static void render_video(View *view)
                      TR("Нативный плеер Hikari", "Hikari native player"));
         const char *message = "";
         switch (view->video_status) {
-        case -1: message = TR("Открываем выбранный источник…", "Opening the selected source…"); break;
+        case -1: message = TR("Проверяем поток. Подготовка через хаб может занять несколько минут. O: назад.",
+                              "Checking stream. The home hub may take a few minutes. O: back."); break;
         case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
         case VIDEO_PLAYER_MISSING: message = TR("Нативный видеоплеер недоступен",
                                                  "Native video player unavailable"); break;
         case VIDEO_CONFIG_ERROR: message = TR("Не удалось сохранить позицию серии", "Could not save episode progress"); break;
         case VIDEO_LAUNCH_ERROR: message = TR("Не удалось воспроизвести поток", "Could not play the stream"); break;
+        case VIDEO_HUB_REQUIRED: message = TR("Поток слишком тяжёл для PSP. Нужен домашний хаб или другой источник.",
+                                              "Stream is too demanding for PSP. Use the home hub or choose another source."); break;
+        case VIDEO_HUB_ERROR: message = TR("Домашний хаб не подготовил видео. Проверьте его журнал.",
+                                           "Home hub could not prepare the video. Check its log."); break;
         }
         ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
             TR("X: пауза  ←/→: перемотка  O: назад. Позиция сохраняется на PSP.",

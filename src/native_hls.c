@@ -1,4 +1,6 @@
 #include "native_hls.h"
+#include "native_avc.h"
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +70,62 @@ int native_hls_next(NativeHlsPlaylist *list, char url[VIDEO_URL_SIZE], unsigned 
     return 0;
 }
 
+/* Attribute values can contain commas inside quotes (notably CODECS). */
+static const char *attribute(const char *list, const char *name, size_t *length)
+{
+    size_t key = strlen(name);
+    while (*list) {
+        const char *eq = list + strcspn(list, "=,");
+        if (*eq != '=') return NULL;
+        const char *value = eq + 1;
+        const char *end = value + strcspn(value, ",");
+        const char *next = end;
+        if (*value == '"') {
+            ++value;
+            end = strchr(value, '"');
+            if (!end || (end[1] && end[1] != ',')) return NULL;
+            next = end + 1;
+        }
+        if ((size_t)(eq - list) == key && !memcmp(list, name, key)) {
+            *length = end - value;
+            return value;
+        }
+        list = *next ? next + 1 : next;
+    }
+    return NULL;
+}
+
+enum { VARIANT_HARDWARE, VARIANT_UNKNOWN, VARIANT_SOFTWARE };
+
+static int variant_priority(const char *attributes)
+{
+    size_t length;
+    const char *codecs = attribute(attributes, "CODECS", &length);
+    if (!codecs) return VARIANT_UNKNOWN;
+    unsigned profile, flags, level;
+    const char *end = codecs + length;
+    while (codecs < end) {
+        size_t n = strcspn(codecs, ",\"");
+        if (n == 11 && (!memcmp(codecs, "avc1.", 5) || !memcmp(codecs, "avc3.", 5)) &&
+            strspn(codecs + 5, "0123456789abcdefABCDEF") == 6 &&
+            sscanf(codecs + 5, "%2x%2x%2x", &profile, &flags, &level) == 3) {
+            if ((profile != 66 && profile != 77) || level > 30) return VARIANT_SOFTWARE;
+            const char *resolution = attribute(attributes, "RESOLUTION", &length);
+            unsigned width, height;
+            int used = 0;
+            if (!resolution || length > 11 ||
+                sscanf(resolution, "%5ux%5u%n", &width, &height, &used) != 2 || (size_t)used != length)
+                return VARIANT_UNKNOWN;
+            return avc_hardware_supported(profile, width, height) ? VARIANT_HARDWARE : VARIANT_SOFTWARE;
+        }
+        codecs += n;
+        if (codecs >= end || *codecs != ',') break;
+        ++codecs;
+        while (codecs < end && *codecs == ' ') ++codecs;
+    }
+    return VARIANT_UNKNOWN;
+}
+
 int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char variant[VIDEO_URL_SIZE])
 {
     if (!playback_url_valid(url) || strncmp(body, "#EXTM3U", 7)) return -1;
@@ -90,25 +148,32 @@ int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char 
     list->end = end = write;
     list->body = list->cursor = body + 8;
     unsigned long best = ULONG_MAX, bandwidth = 0;
-    int vod = 0;
+    int vod = 0, unsupported = 0, priority = VARIANT_UNKNOWN, best_priority = INT_MAX;
     for (char *p = list->body; p < end; p += strlen(p) + 1) {
         if (!*p) continue;
         if (!strncmp(p, "#EXT-X-STREAM-INF:", 18)) {
-            const char *b = strstr(p + 18, "BANDWIDTH=");
-            bandwidth = b ? strtoul(b + 10, NULL, 10) : 0;
-            if (!bandwidth) return -1;
+            size_t length;
+            const char *b = attribute(p + 18, "BANDWIDTH", &length);
+            char *end;
+            errno = 0;
+            if (!b || *b < '0' || *b > '9') return -1;
+            bandwidth = strtoul(b, &end, 10);
+            if (!bandwidth || errno || (size_t)(end - b) != length) return -1;
+            priority = variant_priority(p + 18);
         } else if (*p != '#' && bandwidth) {
-            if (bandwidth < best) {
+            if (priority < best_priority || (priority == best_priority && bandwidth < best)) {
                 if (media_resolve(url, p, variant)) return -1;
                 best = bandwidth;
+                best_priority = priority;
             }
             bandwidth = 0;
         } else if (!strcmp(p, "#EXT-X-ENDLIST")) vod = 1;
-        else if (!strncmp(p, "#EXT-X-MAP:", 11) || !strncmp(p, "#EXT-X-BYTERANGE:", 17) ||
-                 (!strncmp(p, "#EXT-X-KEY:", 11) && strncmp(p + 11, "METHOD=NONE", 11))) return -1;
+        else if (!strncmp(p, "#EXT-X-MAP:", 11) || !strncmp(p, "#EXT-X-BYTERANGE:", 17)) unsupported = 1;
+        else if (!strncmp(p, "#EXT-X-KEY:", 11) && strcmp(p + 11, "METHOD=NONE")) return -1;
     }
     if (*variant) return 1;
     if (!vod) return -1;
+    if (unsupported) return HLS_UNSUPPORTED;
     unsigned ms;
     char segment[VIDEO_URL_SIZE];
     int rc;

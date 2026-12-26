@@ -8,5 +8,7 @@ typedef struct {
     unsigned position, duration, frames, audio_frames;
     int completed;
 } PlaybackResult;
-int native_play(const char *url, unsigned resume, PlaybackResult *result);
+enum { NATIVE_NEEDS_HUB = -2 };
+typedef struct { const char *host, *key, *certificate; } HomeHub;
+int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result);
 #endif

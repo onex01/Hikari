@@ -264,6 +264,30 @@ static void video_tests(void)
                     "#EXT-X-STREAM-INF:BANDWIDTH=200000\r\n../low.m3u8\r\n";
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8?x=/a", master, url) == 1);
     assert(!strcmp(url, "https://cdn.example/low.m3u8"));
+    char mixed[] = "#EXTM3U\n"
+                   "#EXT-X-STREAM-INF:BANDWIDTH=190000,RESOLUTION=640x480,CODECS=\"avc1.64001F,mp4a.40.2\"\nhigh.m3u8\n"
+                   "#EXT-X-STREAM-INF:BANDWIDTH=200000\nunknown.m3u8\n"
+                   "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=150000,CODECS=\"mp4a.40.2,avc1.4D401E\",RESOLUTION=640x360,BANDWIDTH=600000\nmain.m3u8\n"
+                   "#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=480x270,CODECS=\"avc1.42C01E,mp4a.40.2\"\nbaseline.m3u8\n";
+    assert(native_hls_parse(&list, "https://cdn.example/main.m3u8", mixed, url) == 1);
+    assert(!strcmp(url, "https://cdn.example/baseline.m3u8"));
+    char wide[] = "#EXTM3U\n"
+                  "#EXT-X-STREAM-INF:BANDWIDTH=200000\nunknown.m3u8\n"
+                  "#EXT-X-STREAM-INF:CODECS=\"mp4a.40.2,avc1.4D401E\",RESOLUTION=640x360,BANDWIDTH=600000\nmain.m3u8\n";
+    assert(native_hls_parse(&list, "https://cdn.example/main.m3u8", wide, url) == 1);
+    assert(!strcmp(url, "https://cdn.example/main.m3u8"));
+    char software[] = "#EXTM3U\n"
+                      "#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x480,CODECS=\"avc1.64001F\"\nlow.m3u8\n"
+                      "#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x480,CODECS=\"avc1.64001F\"\nlarge.m3u8\n";
+    assert(native_hls_parse(&list, "https://cdn.example/main.m3u8", software, url) == 1);
+    assert(!strcmp(url, "https://cdn.example/low.m3u8"));
+    assert(avc_hardware_supported(77, 640, 360));
+    assert(!avc_hardware_supported(77, 640, 480));
+    assert(!avc_hardware_supported(100, 416, 240));
+    AvcFrame compatible = {.profile = 66, .level = 30, .width = 480, .height = 272, .references = 3};
+    assert(avc_frame_hardware_supported(&compatible));
+    compatible.references = 4;
+    assert(!avc_frame_hardware_supported(&compatible));
     char body[] = "#EXTM3U\r\n\r\n#EXTINF:2.510,\r\n/a.ts\r\n#EXTINF:3,\r\npart.ts\r\n#EXT-X-ENDLIST";
     assert(!native_hls_parse(&list, "https://cdn.example/path/main.m3u8?x=/a", body, url));
     assert(list.duration == 5510 && native_hls_seek(&list, 3000) == 2510);
@@ -273,6 +297,8 @@ static void video_tests(void)
     assert(native_hls_next(&list, url, &ms) == 0);
     char encrypted[] = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:3,\na.ts\n#EXT-X-ENDLIST\n";
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", encrypted, url) < 0);
+    char fragmented[] = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:3,\na.m4s\n#EXT-X-ENDLIST\n";
+    assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", fragmented, url) == HLS_UNSUPPORTED);
     char empty[] = "#EXTM3U";
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", empty, url) < 0);
 

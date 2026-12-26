@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 enum { TS_PACKET = 188, VIDEO_LIMIT = 512 * 1024, AUDIO_LIMIT = 32768 };
+enum { TS_UNSUPPORTED = -2 };
 typedef int (*MediaSample)(void *context, int type, const unsigned char *data, size_t size, uint64_t pts);
 typedef struct {
     unsigned char *data;

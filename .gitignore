@@ -8,6 +8,9 @@ token.txt
 token.txt.tmp
 token.txt.bak
 config/profile.txt
+home-hub.txt
+home-hub.pem
+server-key.pem
 settings.ini
 /cache/
 

@@ -42,6 +42,7 @@ typedef struct {
     unsigned dropped;
     uint64_t started;
     int prefix, submitted;
+    int needs_hub;
 } Player;
 
 static uint64_t now(void)
@@ -141,18 +142,24 @@ static int collect(void *context, const unsigned char *data, size_t size)
     return 0;
 }
 
-static int open_playlist(Player *p, const char *url)
+static int open_playlist(Player *p, const char *url, int wait_for_hub)
 {
     char path[VIDEO_URL_SIZE], variant[VIDEO_URL_SIZE];
     strcpy(path, url);
     for (int i = 0; i < 3; ++i) {
         char *cursor = (char *)p->buffer;
         HttpResponse response;
-        if (https_media_get(p->net, path, collect, &cursor, PLAYLIST_LIMIT, NULL, &response)) return -1;
+        uint64_t deadline = now() + 600000000ULL;
+        while (https_media_get(p->net, path, collect, &cursor, PLAYLIST_LIMIT, NULL, &response)) {
+            if (!wait_for_hub || response.status != 503 || now() >= deadline || controls(p)) return -1;
+            cursor = (char *)p->buffer;
+            sceKernelDelayThread(500000);
+        }
         if (memchr(p->buffer, 0, response.length)) return -1;
         *cursor = 0;
         int rc = native_hls_parse(&p->playlist, path, (char *)p->buffer, variant);
         if (rc <= 0) {
+            if (rc == HLS_UNSUPPORTED) p->needs_hub = 1;
             if (rc) return -1;
             char *body = malloc(response.length + 1);
             if (!body) return -1;
@@ -184,12 +191,20 @@ static int play_audio(Player *p, uint64_t until)
             static const int bitrate[] = {0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0};
             static const int rates[] = {44100,48000,32000,0};
             rate = rates[(a[2] >> 2) & 3];
-            if ((a[1] & 0xfe) != 0xfa || !rate) return -1;
+            if ((a[1] & 0xfe) != 0xfa || !rate) {
+                p->needs_hub = 1;
+                return -1;
+            }
             size = 144000 * bitrate[a[2] >> 4] / rate + ((a[2] >> 1) & 1);
         } else {
             static const int rates[] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350,0,0,0};
             rate = rates[(a[2] >> 2) & 15];
-            if (!rate || (a[2] >> 6) != 1 || (a[1] & 6) || (a[6] & 3)) return -1;
+            unsigned channels = ((a[2] & 1) << 2) | (a[3] >> 6);
+            if ((rate != 44100 && rate != 48000 && rate != 32000) || channels != 2 ||
+                (a[2] >> 6) != 1 || (a[1] & 6) || (a[6] & 3)) {
+                p->needs_hub = 1;
+                return -1;
+            }
             size = ((a[3] & 3) << 11) | (a[4] << 3) | (a[5] >> 5);
             skip = a[1] & 1 ? 7 : 9;
         }
@@ -229,7 +244,10 @@ static int show(Player *p, int count)
             continue;
         }
         uint64_t before = now();
-        if (decoder_picture(p->codec) < 0) return -1;
+        if (decoder_picture(p->codec) < 0) {
+            if (!p->result->frames) p->needs_hub = 1;
+            return -1;
+        }
         uint64_t converted = now();
         p->convert_us += converted - before;
         decoder_present(p->codec);
@@ -262,6 +280,13 @@ static int sample(void *context, int type, const unsigned char *data, size_t siz
     if (avc_sample(&p->frame, data, size, p->prefix)) {
         hikari_log("AVC rejected: bytes=%u profile=%u width=%u height=%u SPS=%u", (unsigned)size,
                    p->frame.profile, p->frame.width, p->frame.height, p->frame.sps_size);
+        if (p->frame.sps_size) p->needs_hub = 1;
+        return -1;
+    }
+    if (p->frame.sps_size && !avc_frame_hardware_supported(&p->frame)) {
+        hikari_log("Video needs hub: AVC profile=%u level=%u size=%ux%u references=%u",
+                   p->frame.profile, p->frame.level, p->frame.width, p->frame.height, p->frame.references);
+        p->needs_hub = 1;
         return -1;
     }
     if (!p->frame.size) return 0;
@@ -284,6 +309,7 @@ static int sample(void *context, int type, const unsigned char *data, size_t siz
     int pictures = decoder_video(p->codec, &p->frame);
     ++p->submitted;
     p->decode_us += now() - before;
+    if (pictures < 0 && p->submitted <= 12) p->needs_hub = 1;
     return show(p, pictures);
 }
 
@@ -318,7 +344,9 @@ static int run_hls(Player *p)
         unsigned index = read % BUFFER_SIZE, n = BUFFER_SIZE - index;
         if (n > available) n = available;
         if (n > 4096) n = 4096;
-        if (native_ts_consume(&p->ts, p->buffer + index, n)) {
+        int status = native_ts_consume(&p->ts, p->buffer + index, n);
+        if (status) {
+            if (status == TS_UNSUPPORTED) p->needs_hub = 1;
             hikari_log("TS stopped: bytes=%u video=%d audio=%d type=%d", read, p->ts.video.pid,
                        p->ts.audio.pid, p->ts.audio.type);
             break;
@@ -430,7 +458,7 @@ static int run_mp4(Player *p, const char *url)
     AVIOContext *io = buffer ? avio_alloc_context(buffer, 16384, 0, &reader, read_mp4, NULL, seek_mp4) : NULL;
     AVPacket *packet = av_packet_alloc();
     AVDictionary *options = NULL;
-    int rc = -1, video = -1, audio = -1;
+    int rc = -1, video = -1, audio = -1, has_audio = 0;
     if (!format || !io || !packet) goto done;
     format->pb = io;
     format->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -441,10 +469,14 @@ static int run_mp4(Player *p, const char *url)
     if (status < 0) { hikari_log("MP4 open: %d", status); goto done; }
     for (unsigned i = 0; i < format->nb_streams; ++i) {
         AVCodecParameters *par = format->streams[i]->codecpar;
+        if (par->codec_type == AVMEDIA_TYPE_AUDIO) has_audio = 1;
         if (par->codec_id == AV_CODEC_ID_H264 && video < 0) video = i;
         if ((par->codec_id == AV_CODEC_ID_AAC || par->codec_id == AV_CODEC_ID_MP3) && audio < 0) audio = i;
     }
-    if (video < 0) goto done;
+    if (video < 0 || (has_audio && audio < 0)) {
+        p->needs_hub = 1;
+        goto done;
+    }
     AVStream *track = format->streams[video];
     int64_t duration = format->duration;
     if (duration == AV_NOPTS_VALUE && track->duration != AV_NOPTS_VALUE)
@@ -453,9 +485,16 @@ static int run_mp4(Player *p, const char *url)
         hikari_log("MP4 duration unavailable: %lld", (long long)duration);
         goto done;
     }
-    if (mp4_config(p, track->codecpar)) {
-        hikari_log("MP4 rejected AVC configuration: profile=%u size=%d", p->frame.profile,
-                   format->streams[video]->codecpar->extradata_size);
+    if (mp4_config(p, track->codecpar) || !avc_frame_hardware_supported(&p->frame)) {
+        p->needs_hub = 1;
+        hikari_log("MP4 needs hub: profile=%u level=%u size=%ux%u references=%u", p->frame.profile,
+                   p->frame.level, p->frame.width, p->frame.height, p->frame.references);
+        goto done;
+    }
+    AVRational rate = track->avg_frame_rate;
+    if (rate.den > 0 && (int64_t)rate.num > (int64_t)rate.den * 30) {
+        p->needs_hub = 1;
+        hikari_log("MP4 needs hub: frame rate %d/%d", rate.num, rate.den);
         goto done;
     }
     p->result->duration = duration / 1000;
@@ -474,6 +513,7 @@ static int run_mp4(Player *p, const char *url)
         } else if (index == audio) {
             if (queue_mp4_audio(p, format->streams[audio]->codecpar, packet)) {
                 hikari_log("MP4 audio rejected: bytes=%d", packet->size);
+                p->needs_hub = 1;
                 goto done;
             }
         }
@@ -491,7 +531,7 @@ done:
     return rc;
 }
 
-int native_play(const char *url, unsigned resume, PlaybackResult *result)
+int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result)
 {
     Player *p = calloc(1, sizeof(*p));
     if (!p) return -1;
@@ -500,7 +540,7 @@ int native_play(const char *url, unsigned resume, PlaybackResult *result)
     hikari_log("Media display: framebuffer VRAM=%u bytes", 2u * 512 * 272 * 4);
     p->target = resume <= 86400 ? resume * 1000 : 0;
     p->buttons = PSP_CTRL_CROSS;
-    p->net = https_media_create();
+    p->net = hub ? https_media_create_hub(hub->host, hub->certificate) : https_media_create();
     p->video = malloc(VIDEO_LIMIT);
     p->audio = malloc(AUDIO_LIMIT);
     p->queue = malloc(AUDIO_QUEUE);
@@ -510,8 +550,20 @@ int native_play(const char *url, unsigned resume, PlaybackResult *result)
     if (p->net) https_media_set_interrupt(p->net, network_controls, p);
     if (!p->net || !p->video || !p->audio || !p->queue || !p->buffer || !p->frame.packet) goto done;
     size_t len = strcspn(url, "?#");
-    int mp4 = len >= 4 && !memcmp(url + len - 4, ".mp4", 4);
-    if (!mp4 && open_playlist(p, url)) goto done;
+    int mp4 = !hub && len >= 4 && !memcmp(url + len - 4, ".mp4", 4);
+    char hub_url[VIDEO_URL_SIZE];
+    if (hub) {
+        char path[64], *cursor = path;
+        HttpResponse response;
+        if (https_hub_submit(p->net, hub->key, url, collect, &cursor, sizeof(path) - 1, &response)) goto done;
+        *cursor = 0;
+        static const char suffix[] = "/index.m3u8";
+        if (response.length != 6 + 32 + sizeof(suffix) - 1 || strncmp(path, "/jobs/", 6) ||
+            strspn(path + 6, "0123456789abcdef") != 32 || strcmp(path + 38, suffix)) goto done;
+        snprintf(hub_url, sizeof(hub_url), "https://%s%s", hub->host, path);
+        url = hub_url;
+    }
+    if (!mp4 && open_playlist(p, url, hub != NULL)) goto done;
     if (!mp4 && p->target >= result->duration) p->target = 0;
     do {
         rc = -1;
@@ -537,7 +589,7 @@ int native_play(const char *url, unsigned resume, PlaybackResult *result)
         p->codec = NULL;
         if (p->command == SEEK) {
             https_media_destroy(p->net);
-            p->net = https_media_create();
+            p->net = hub ? https_media_create_hub(hub->host, hub->certificate) : https_media_create();
             if (!p->net) break;
             if (mp4) https_media_set_interrupt(p->net, network_controls, p);
         }
@@ -546,6 +598,7 @@ int native_play(const char *url, unsigned resume, PlaybackResult *result)
     if (!result->frames && p->command != EXIT) rc = -1;
 done:
     if (p->command == EXIT) rc = 0;
+    else if (p->needs_hub) rc = NATIVE_NEEDS_HUB;
     hikari_log("Dropped video frames=%u", p->dropped);
     uint64_t elapsed = now() - began;
     hikari_log("Media transfer: %llu bytes / %llu ms, average %llu kbit/s",

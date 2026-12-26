@@ -17,6 +17,9 @@ int https_libria_page(const char *url, HttpResponse *response, char *body, size_
 
 typedef struct MediaConnection MediaConnection;
 MediaConnection *https_media_create(void);
+MediaConnection *https_media_create_hub(const char *host, const char *certificate);
+int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
+                     void *context, size_t limit, HttpResponse *response);
 void https_media_set_interrupt(MediaConnection *media, int (*interrupt)(void *), void *context);
 void https_media_cancel(MediaConnection *media);
 void https_media_destroy(MediaConnection *media);

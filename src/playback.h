@@ -6,7 +6,8 @@
 enum { VIDEO_CHOICES = 128, VIDEO_URL_SIZE = 512 };
 enum VideoLevel { VIDEO_DUB, VIDEO_SOURCE, VIDEO_EPISODE, VIDEO_PLAYER };
 enum VideoPlayer { PLAYER_NATIVE, PLAYER_COUNT };
-enum VideoResult { VIDEO_OK, VIDEO_SOURCE_ERROR, VIDEO_PLAYER_MISSING, VIDEO_CONFIG_ERROR, VIDEO_LAUNCH_ERROR };
+enum VideoResult { VIDEO_OK, VIDEO_SOURCE_ERROR, VIDEO_PLAYER_MISSING, VIDEO_CONFIG_ERROR, VIDEO_LAUNCH_ERROR,
+                   VIDEO_HUB_REQUIRED, VIDEO_HUB_ERROR };
 
 typedef struct { int id; char name[96]; unsigned seconds; int watched; } VideoChoice;
 typedef struct {

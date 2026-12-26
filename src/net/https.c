@@ -7,6 +7,7 @@
 #include "psp_net.h"
 
 #include <errno.h>
+#include <arpa/inet.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -118,6 +119,7 @@ struct MediaConnection {
     mbedtls_x509_crt ca;
     mbedtls_ctr_drbg_context drbg;
     char host[256];
+    const char *hub_host, *hub_ca;
 };
 
 static void disconnect(MediaConnection *session)
@@ -136,14 +138,16 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
                        char *diagnostic, size_t diagnostic_size)
 {
     struct in_addr address;
-    int rc = psp_net_resolve(host, &address);
+    int rc = 0;
+    if (session->hub_host) rc = inet_aton(host, &address) ? 0 : -EINVAL;
+    else rc = psp_net_resolve(host, &address);
     if (rc < 0) {
-        snprintf(diagnostic, diagnostic_size, "API DNS failed: 0x%08X", (unsigned int)rc);
+        snprintf(diagnostic, diagnostic_size, "Host resolution failed: 0x%08X", (unsigned int)rc);
         return rc;
     }
-    session->connection.fd = psp_net_connect(address, 443);
+    session->connection.fd = psp_net_connect(address, session->hub_host ? 8443 : 443);
     if (session->connection.fd < 0) {
-        snprintf(diagnostic, diagnostic_size, "API TCP connect failed: %d", session->connection.fd);
+        snprintf(diagnostic, diagnostic_size, "TCP connect failed: %d", session->connection.fd);
         return session->connection.fd;
     }
 
@@ -157,12 +161,12 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
     if (rc != 0)
         goto tls_error;
     phase = "TLS trust store";
-    rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)hikari_api_ca_pem,
-                                strlen(hikari_api_ca_pem) + 1);
+    const char *ca = session->hub_ca ? session->hub_ca : hikari_api_ca_pem;
+    rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)ca, strlen(ca) + 1);
     if (rc != 0)
         goto tls_error;
 
-    if (session->connection.media) {
+    if (session->connection.media && !session->hub_host) {
         hikari_log("Video TLS host: %s", host);
         rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)hikari_media_ca_pem,
                                    strlen(hikari_media_ca_pem) + 1);
@@ -351,6 +355,42 @@ MediaConnection *https_media_create(void)
     return media;
 }
 
+MediaConnection *https_media_create_hub(const char *host, const char *certificate)
+{
+    MediaConnection *media = https_media_create();
+    if (media) {
+        media->hub_host = host;
+        media->hub_ca = certificate;
+    }
+    return media;
+}
+
+int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
+                     void *context, size_t limit, HttpResponse *response)
+{
+    char diagnostic[160], request[1024];
+    *response = (HttpResponse){0};
+    disconnect(media);
+    if (interrupted(&media->connection)) return -1;
+    if (connect_tls(media, media->hub_host, TLS_TIMEOUT_US, diagnostic, sizeof(diagnostic))) {
+        hikari_log("Home hub TLS: %s", diagnostic);
+        disconnect(media);
+        return -1;
+    }
+    int n = snprintf(request, sizeof(request), "POST /jobs HTTP/1.1\r\nHost: %s:8443\r\n"
+                     "Authorization: Bearer %s\r\nContent-Type: text/plain\r\n"
+                     "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
+                     media->hub_host, key, (unsigned)strlen(source), source);
+    int io = 0, rc = -1;
+    media->connection.deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
+    if (n > 0 && n < (int)sizeof(request) && !write_request(&media->connection, request, n) &&
+        !http_stream_response(read_https, &media->connection, response, sink, context, limit, NULL, &io) &&
+        response->status == 200) rc = 0;
+    if (rc) hikari_log("Home hub request failed: HTTP %d", response->status);
+    disconnect(media);
+    return rc;
+}
+
 void https_media_cancel(MediaConnection *media)
 {
     atomic_store(&media->connection.cancelled, 1);
@@ -386,6 +426,7 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
         if (length >= sizeof(host)) return -1;
         memcpy(host, url + 8, length);
         host[length] = 0;
+        if (media->hub_host && strcmp(media->hub_host, host)) return -1;
         if (strcmp(host, media->host)) disconnect(media);
         int reuse = media->connection.fd >= 0;
         if (!reuse) {
@@ -397,9 +438,9 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
             }
             strcpy(media->host, host);
         }
-        int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s\r\n"
+        int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s%s\r\n"
                          "User-Agent: Hikari/0.3.0 (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
-                         "Connection: keep-alive\r\n%s\r\n", path, host, range_header);
+                         "Connection: keep-alive\r\n%s\r\n", path, host, media->hub_host ? ":8443" : "", range_header);
         if (n < 0 || n >= (int)sizeof(request)) return -1;
         media->connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;
         *response = (HttpResponse){0};
@@ -414,7 +455,7 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
         }
         if (response->status == (range ? 206 : 200)) return 0;
         if (response->status < 300 || response->status >= 400 || !response->location[0]) {
-            hikari_log("Video HTTP status %d", response->status);
+            if (!media->hub_host || response->status != 503) hikari_log("Video HTTP status %d", response->status);
             return -1;
         }
         char redirected[VIDEO_URL_SIZE];

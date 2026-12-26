@@ -2,6 +2,19 @@
 #include "native_ts.h"
 #include <string.h>
 
+int avc_hardware_supported(unsigned profile, unsigned width, unsigned height)
+{
+    if (!width || !height) return 0;
+    if (profile == 66) return width <= 480 && height <= 272;
+    return profile == 77 && width <= 640 && height <= 368;
+}
+
+int avc_frame_hardware_supported(const AvcFrame *frame)
+{
+    return frame->level <= 30 && frame->references <= 3 &&
+           avc_hardware_supported(frame->profile, frame->width, frame->height);
+}
+
 typedef struct { const unsigned char *data; unsigned bit, limit; int error; } Bits;
 
 static unsigned bits(Bits *b, unsigned n)
@@ -36,7 +49,8 @@ static int dimensions(AvcFrame *frame)
     frame->profile = bits(&b, 8);
     if (frame->profile != 66 && frame->profile != 77 && frame->profile != 100) return -1;
     bits(&b, 8);
-    if (bits(&b, 8) > 41 || ue(&b) > 31) return -1;
+    frame->level = bits(&b, 8);
+    if (frame->level > 41 || ue(&b) > 31) return -1;
     if (frame->profile == 100) {
         if (ue(&b) != 1 || ue(&b) || ue(&b) || bits(&b, 1) || bits(&b, 1)) return -1;
     }
@@ -49,7 +63,8 @@ static int dimensions(AvcFrame *frame)
         if (count > 255) return -1;
         while (count--) ue(&b);
     } else if (order != 2) return -1;
-    if (ue(&b) > 16) return -1;
+    frame->references = ue(&b);
+    if (frame->references > 16) return -1;
     bits(&b, 1);
     unsigned width = 16 * (ue(&b) + 1), height = 16 * (ue(&b) + 1);
     frame->width = width;

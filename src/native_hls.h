@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 enum { PLAYLIST_LIMIT = 128 * 1024 };
+enum { HLS_UNSUPPORTED = -2 };
 typedef struct {
     char base[VIDEO_URL_SIZE];
     char *body, *cursor, *end;
