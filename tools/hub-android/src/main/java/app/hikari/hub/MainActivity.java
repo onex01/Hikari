@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
             }
         });
         TextView instructions = new TextView(this);
-        instructions.setText("Сохраните оба файла и скопируйте их в config/ рядом с EBOOT.PBP на PSP.");
+        instructions.setText("На PSP выберите «Домашний по IP» и введите IPv4 телефона. Файлы ниже нужны для старых версий Hikari.");
         layout.addView(instructions);
         exportConfig = button(layout, "Сохранить home-hub.txt", () -> export(EXPORT_CONFIG, "home-hub.txt"));
         exportCert = button(layout, "Сохранить home-hub.pem", () -> export(EXPORT_CERT, "home-hub.pem"));
@@ -105,8 +105,7 @@ public final class MainActivity extends Activity {
         String message = "Сначала запустите хаб.";
         try {
             String[] config = readPairingFile("home-hub.txt").split(" ");
-            String fingerprint = readPairingFile("fingerprint.txt");
-            if (config.length == 2) message = "IPv4: " + config[0] + "\n\nКлюч:\n" + config[1] + "\n\nSHA-256:\n" + fingerprint;
+            if (config.length == 2) message = "Выберите «Домашний по IP».\n\nIPv4: " + config[0];
         } catch (IOException ignored) { }
         new AlertDialog.Builder(this).setTitle("Настройки PSP → Домашние хабы")
                 .setMessage(message).setPositiveButton("OK", null).show();

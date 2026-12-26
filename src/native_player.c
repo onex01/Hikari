@@ -570,7 +570,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     hikari_log("Media display: framebuffer VRAM=%u bytes", 2u * 512 * 272 * 4);
     p->target = resume <= 86400 ? resume * 1000 : 0;
     p->buttons = PSP_CTRL_CROSS;
-    p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint) : https_media_create();
+    p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint, hub->public_tls) : https_media_create();
     p->video = malloc(VIDEO_LIMIT);
     p->audio = malloc(AUDIO_LIMIT);
     p->queue = malloc(AUDIO_QUEUE);
@@ -619,7 +619,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
         p->codec = NULL;
         if (p->command == SEEK) {
             https_media_destroy(p->net);
-            p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint) : https_media_create();
+            p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint, hub->public_tls) : https_media_create();
             if (!p->net) break;
             if (mp4) https_media_set_interrupt(p->net, network_controls, p);
         }

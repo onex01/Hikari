@@ -9,6 +9,6 @@ typedef struct {
     int completed;
 } PlaybackResult;
 enum { NATIVE_NEEDS_HUB = -2 };
-typedef struct { const char *host, *key, *certificate, *fingerprint; } HomeHub;
+typedef struct { const char *host, *key, *certificate, *fingerprint; int public_tls; } HomeHub;
 int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result);
 #endif

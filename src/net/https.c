@@ -14,6 +14,7 @@
 #include <pspkernel.h>
 #include <pspnet_inet.h>
 #include <mbedtls/ctr_drbg.h>
+#include <mbedtls/asn1.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/platform_util.h>
@@ -121,6 +122,8 @@ struct MediaConnection {
     mbedtls_ctr_drbg_context drbg;
     char host[256];
     const char *hub_host, *hub_ca;
+    int public_hub, discover_hub;
+    struct in_addr public_ip;
     char hub_pin[65];
 };
 
@@ -137,12 +140,31 @@ static int verify_hub(void *context, mbedtls_x509_crt *certificate, int depth, u
     const MediaConnection *media = context;
     if (depth) return 0;
     char actual[65];
-    if (hub_fingerprint(certificate, actual) || strcmp(actual, media->hub_pin)) {
+    if (hub_fingerprint(certificate, actual) || (!media->discover_hub && strcmp(actual, media->hub_pin)) ||
+        (media->discover_hub && (certificate->next || certificate->issuer_raw.len != certificate->subject_raw.len ||
+         memcmp(certificate->issuer_raw.p, certificate->subject_raw.p, certificate->issuer_raw.len)))) {
         *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
         return 0;
     }
-    /* The exact leaf certificate was paired out of band for this LAN address. */
-    *flags &= ~(MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_CN_MISMATCH);
+    /* LAN discovery checks the private address; later connections require its saved certificate. */
+    *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    if (!media->discover_hub) *flags &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
+    return 0;
+}
+
+static int verify_public_ip(void *context, mbedtls_x509_crt *certificate, int depth, uint32_t *flags)
+{
+    const struct in_addr *address = context;
+    if (depth) return 0;
+    /* mbedTLS 2.28 validates DNS names but does not match the iPAddress SAN. */
+    for (const mbedtls_x509_sequence *san = &certificate->subject_alt_names; san; san = san->next) {
+        if (san->buf.tag == (MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_IP_ADDRESS) &&
+            san->buf.len == sizeof(address->s_addr) && !memcmp(san->buf.p, &address->s_addr, san->buf.len)) {
+            *flags &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
+            return 0;
+        }
+    }
+    *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
     return 0;
 }
 
@@ -162,14 +184,14 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
                        char *diagnostic, size_t diagnostic_size)
 {
     struct in_addr address;
+    int numeric = session->hub_host && inet_aton(host, &address);
     int rc = 0;
-    if (session->hub_host) rc = inet_aton(host, &address) ? 0 : -EINVAL;
-    else rc = psp_net_resolve(host, &address);
+    if (!numeric) rc = session->hub_host && !session->public_hub ? -EINVAL : psp_net_resolve(host, &address);
     if (rc < 0) {
         snprintf(diagnostic, diagnostic_size, "Host resolution failed: 0x%08X", (unsigned int)rc);
         return rc;
     }
-    session->connection.fd = psp_net_connect(address, session->hub_host ? 8443 : 443);
+    session->connection.fd = psp_net_connect(address, session->hub_host && !session->public_hub ? 8443 : 443);
     if (session->connection.fd < 0) {
         snprintf(diagnostic, diagnostic_size, "TCP connect failed: %d", session->connection.fd);
         return session->connection.fd;
@@ -185,17 +207,17 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
     if (rc != 0)
         goto tls_error;
     phase = "TLS trust store";
-    const char *ca = session->hub_host ? session->hub_ca : hikari_api_ca_pem;
+    const char *ca = session->hub_host && !session->public_hub ? session->hub_ca : hikari_api_ca_pem;
     if (ca) {
         rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)ca, strlen(ca) + 1);
         if (rc != 0) goto tls_error;
-        if (session->hub_host && !session->hub_pin[0]) {
+        if (session->hub_host && !session->public_hub && !session->hub_pin[0]) {
             rc = hub_fingerprint(&session->ca, session->hub_pin);
             if (rc) goto tls_error;
         }
     }
 
-    if (session->connection.media && !session->hub_host) {
+    if (session->connection.media && (!session->hub_host || session->public_hub)) {
         hikari_log("Video TLS host: %s", host);
         rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)hikari_media_ca_pem,
                                    strlen(hikari_media_ca_pem) + 1);
@@ -209,7 +231,11 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
     mbedtls_ssl_conf_min_version(&session->config, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
     mbedtls_ssl_conf_authmode(&session->config, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&session->config, &session->ca, NULL);
-    if (session->hub_host) mbedtls_ssl_conf_verify(&session->config, verify_hub, session);
+    if (session->hub_host && !session->public_hub) mbedtls_ssl_conf_verify(&session->config, verify_hub, session);
+    else if (session->public_hub && numeric) {
+        session->public_ip = address;
+        mbedtls_ssl_conf_verify(&session->config, verify_public_ip, &session->public_ip);
+    }
     mbedtls_ssl_conf_rng(&session->config, mbedtls_ctr_drbg_random, &session->drbg);
     rc = mbedtls_ssl_setup(&session->connection.ssl, &session->config);
     if (rc == 0)
@@ -385,21 +411,22 @@ MediaConnection *https_media_create(void)
     return media;
 }
 
-MediaConnection *https_media_create_hub(const char *host, const char *certificate, const char *fingerprint)
+MediaConnection *https_media_create_hub(const char *host, const char *certificate, const char *fingerprint, int public_tls)
 {
     MediaConnection *media = https_media_create();
     if (media) {
         media->hub_host = host;
         media->hub_ca = certificate;
+        media->public_hub = public_tls;
         if (fingerprint) snprintf(media->hub_pin, sizeof(media->hub_pin), "%s", fingerprint);
     }
     return media;
 }
 
-int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
-                     void *context, size_t limit, HttpResponse *response)
+static int hub_post(MediaConnection *media, const char *path, const char *key, const char *body, HttpSink sink,
+                    void *context, size_t limit, HttpResponse *response)
 {
-    char diagnostic[160], request[1024];
+    char diagnostic[160], request[1024], authorization[96] = "";
     *response = (HttpResponse){0};
     disconnect(media);
     if (interrupted(&media->connection)) return -1;
@@ -408,17 +435,63 @@ int https_hub_submit(MediaConnection *media, const char *key, const char *source
         disconnect(media);
         return -1;
     }
-    int n = snprintf(request, sizeof(request), "POST /jobs HTTP/1.1\r\nHost: %s:8443\r\n"
-                     "Authorization: Bearer %s\r\nContent-Type: text/plain\r\n"
+    if (key && *key) snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s\r\n", key);
+    int n = snprintf(request, sizeof(request), "POST %s HTTP/1.1\r\nHost: %s%s\r\n"
+                     "%sContent-Type: text/plain\r\n"
                      "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
-                     media->hub_host, key, (unsigned)strlen(source), source);
+                     path, media->hub_host, media->public_hub ? "" : ":8443", authorization, (unsigned)strlen(body), body);
     int io = 0, rc = -1;
     media->connection.deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
     if (n > 0 && n < (int)sizeof(request) && !write_request(&media->connection, request, n) &&
         !http_stream_response(read_https, &media->connection, response, sink, context, limit, NULL, &io) &&
         response->status == 200) rc = 0;
     if (rc) hikari_log("Home hub request failed: HTTP %d", response->status);
+    mbedtls_platform_zeroize(request, sizeof(request));
+    mbedtls_platform_zeroize(authorization, sizeof(authorization));
+    return rc;
+}
+
+int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
+                     void *context, size_t limit, HttpResponse *response)
+{
+    int rc = hub_post(media, "/jobs", key, source, sink, context, limit, response);
     disconnect(media);
+    return rc;
+}
+
+static int collect_pairing(void *context, const unsigned char *bytes, size_t length)
+{
+    char **cursor = context;
+    memcpy(*cursor, bytes, length);
+    *cursor += length;
+    return 0;
+}
+
+int https_hub_pair(const char *host, int public_tls, const char *credential, char key[65], char fingerprint[65])
+{
+    MediaConnection *media = https_media_create_hub(host, NULL, NULL, public_tls);
+    if (!media) return -1;
+    media->discover_hub = !public_tls;
+    char output[65], *cursor = output;
+    HttpResponse response;
+    int full_key = strlen(credential) == 64;
+    int code = !full_key && *credential;
+    int rc = hub_post(media, code ? "/pair" : "/check", full_key ? credential : NULL,
+                      code ? credential : "", collect_pairing, &cursor, sizeof(output) - 1, &response);
+    if (!rc) {
+        *cursor = 0;
+        if (code) {
+            if (response.length != 64 || strspn(output, "0123456789abcdef") != 64) rc = -1;
+            else memcpy(key, output, 65);
+        } else if (response.length != sizeof("hikari-hub") - 1 || memcmp(output, "hikari-hub", sizeof("hikari-hub") - 1)) rc = -1;
+        else if (full_key) memcpy(key, credential, 65);
+        if (!rc && !public_tls) {
+            const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&media->connection.ssl);
+            rc = peer ? hub_fingerprint(peer, fingerprint) : -1;
+        }
+    }
+    mbedtls_platform_zeroize(output, sizeof(output));
+    https_media_destroy(media);
     return rc;
 }
 
@@ -471,7 +544,8 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
         }
         int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s%s\r\n"
                          "User-Agent: Hikari/" HIKARI_VERSION " (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
-                         "Connection: keep-alive\r\n%s%s\r\n", path, host, media->hub_host ? ":8443" : "", range_header,
+                         "Connection: keep-alive\r\n%s%s\r\n", path, host,
+                         media->hub_host && !media->public_hub ? ":8443" : "", range_header,
                          media->hub_host ? "X-Hikari-Progressive: 1\r\n" : "");
         if (n < 0 || n >= (int)sizeof(request)) return -1;
         media->connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;

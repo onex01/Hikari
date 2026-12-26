@@ -14,7 +14,7 @@ from contextlib import redirect_stdout
 import certifi
 import imageio_ffmpeg
 
-from home_hub import LAN, VERSION, pairing_fingerprint, prepare_pairing, process_encoder, serve
+from home_hub import LAN, VERSION, hub_options, pairing_code, prepare_pairing, process_encoder, serve
 from hub_certificate import issue_certificate
 
 
@@ -30,12 +30,16 @@ def default_host():
     return ""
 
 
-def configure_autostart(state, enabled):
+def configure_autostart(state, enabled, args):
     if getattr(sys, "frozen", False):
         command = [sys.executable]
     else:
         command = [sys.executable, str(Path(__file__).resolve())]
     command += ["--background", "--state", str(state)]
+    if enabled and args.mode != "home":
+        command += ["--mode", args.mode]
+        if args.certificate:
+            command += ["--certificate", str(args.certificate.resolve()), "--private-key", str(args.private_key.resolve())]
     if sys.platform == "win32":
         import winreg
 
@@ -83,17 +87,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION.read_text().strip())
     parser.add_argument("--state", type=Path, default=default_state)
-    parser.add_argument("--host", help="private IPv4 address for first-time pairing")
+    parser.add_argument("--host", help="IPv4 address to bind")
     autostart = parser.add_mutually_exclusive_group()
     autostart.add_argument("--enable-autostart", action="store_true")
     autostart.add_argument("--disable-autostart", action="store_true")
     parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = hub_options(parser).parse_args()
     state = args.state.resolve()
     os.umask(0o077)
     try:
         if args.disable_autostart:
-            configure_autostart(state, False)
+            configure_autostart(state, False, args)
             print("Autostart disabled.")
             return
         config = state / "home-hub.txt"
@@ -104,14 +108,15 @@ def main():
             detected = default_host()
             args.host = input(f"Home network IP [{detected}]: ").strip() or detected
         host = args.host or config.read_text(encoding="ascii").split()[0]
-        pairing = prepare_pairing(state, host, issue_certificate)
+        pin = pairing_code(args)
+        pairing = prepare_pairing(state, host, issue_certificate, args.mode, args.certificate, args.private_key)
         if args.enable_autostart:
-            configure_autostart(state, True)
+            configure_autostart(state, True, args)
             print("Autostart enabled for the next user login.")
             return
         if first_run and sys.stdin.isatty():
             if input("Start Hikari Hub automatically when you sign in? [y/N] ").strip().lower() == "y":
-                configure_autostart(state, True)
+                configure_autostart(state, True, args)
             open_pairing_folder(state)
         encode = process_encoder(imageio_ffmpeg.get_ffmpeg_exe(), certifi.where())
         if args.background:
@@ -122,7 +127,7 @@ def main():
             with (state / "hub.log").open("w", encoding="utf-8") as log, redirect_stdout(log):
                 for attempt in range(60):
                     try:
-                        serve(state, host, pairing, encode, lambda: False)
+                        serve(state, host, pairing, encode, lambda: False, args.mode)
                         break
                     except OSError as error:
                         if attempt == 59:
@@ -130,9 +135,9 @@ def main():
                             return 1
                         time.sleep(2)  # Wi-Fi may still be joining when the user signs in.
         else:
-            print(f"Copy home-hub.txt and home-hub.pem from {state} to Hikari/config/ on PSP.", flush=True)
-            print(f"PSP pairing — IPv4: {host}\nKey: {pairing[0].decode()}\nSHA-256: {pairing_fingerprint(state)}", flush=True)
-            serve(state, host, pairing, encode, lambda: False)
+            if args.mode == "home":
+                print(f"PSP: choose Home by IP and enter {host}.", flush=True)
+            serve(state, host, pairing, encode, lambda: False, args.mode, pin)
     except (OSError, ValueError, EOFError) as error:
         parser.exit(1, f"Home hub: {error}\n")
 

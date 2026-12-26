@@ -4,6 +4,7 @@
 #include "log.h"
 #include "osk.h"
 #include "home_hubs.h"
+#include "https.h"
 #include "ui_font.h"
 
 #include <pspctrl.h>
@@ -41,7 +42,7 @@ typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
     int fullscreen, debug, video_status, confirm_logout;
-    int show_hubs, hub_selection, hub_notice;
+    int show_hubs, hub_selection, hub_notice, hub_mode;
     HubList hubs;
     Playback video;
     size_t screenshot, comment;
@@ -376,9 +377,14 @@ static void render(View *view, const Profile *profile, const char *version, cons
             ui_font_text(25, 114 + i * 20, 430, 0, i == view->hub_selection ? accent : muted, label);
         }
         if (!view->hubs.count) ui_font_text(25, 114, 430, 0, muted, TR("Хабы не добавлены", "No hubs paired"));
-        if (view->hub_notice) ui_font_text(25, 195, 430, 0, accent, view->hub_notice == 1 ?
-            TR("Неверные данные или список заполнен", "Invalid pairing details or list is full") :
-            TR("Не удалось прочитать или сохранить хабы", "Could not read or save hubs"));
+        const char *mode = view->hub_mode == HUB_HOME ? TR("Домашний по IP", "Home by IP") :
+                           view->hub_mode == HUB_OPEN ? TR("Открытый HTTPS", "Open HTTPS") : TR("Закрытый HTTPS", "Closed HTTPS");
+        snprintf(label, sizeof(label), "%s: %s", TR("←/→ Тип", "Left/right type"), mode);
+        ui_font_text(25, 180, 430, 0, muted, label);
+        if (view->hub_notice) ui_font_text(25, 210, 430, 0, accent, view->hub_notice == 1 ?
+            TR("Неверные данные или список заполнен", "Invalid pairing details or list is full") : view->hub_notice == 2 ?
+            TR("Не удалось прочитать или сохранить хабы", "Could not read or save hubs") :
+            TR("Хаб отклонил подключение. Проверьте IP, режим и код.", "Hub connection failed. Check address, mode and code."));
         footer = TR("X: добавить  △: первым  □: удалить  O: назад", "X: add  △: make first  □: remove  O: back");
     } else if (view->tab == OPTIONS) {
         const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
@@ -553,6 +559,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             int count = view.hubs.count, index = view.hub_selection;
             HubList updated = view.hubs;
             int changed = 0;
+            if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
+                int step = pressed & PSP_CTRL_RIGHT ? 1 : 2;
+                view.hub_mode = HUB_HOME + (view.hub_mode - HUB_HOME + step) % 3;
+                view.hub_notice = 0;
+            }
             if (count && pressed & PSP_CTRL_UP) view.hub_selection = (index + count - 1) % count;
             if (count && pressed & PSP_CTRL_DOWN) view.hub_selection = (index + 1) % count;
             if (count && pressed & PSP_CTRL_SQUARE) {
@@ -567,26 +578,35 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 index = 0;
                 changed = 1;
             } else if (pressed & PSP_CTRL_CROSS) {
-                HubEntry item = {0};
+                HubEntry item = {.mode = view.hub_mode};
+                char credential[65] = "";
                 sceGuTerm();
-                int rc = osk_input(ui_string(settings, "IPv4 домашнего хаба", "Home hub IPv4"), item.host, sizeof(item.host));
-                if (!rc && !home_hub_address(item.host)) rc = -1;
-                if (!rc) rc = osk_input(ui_string(settings, "Ключ хаба (64 символа)", "Hub key (64 characters)"), item.key, sizeof(item.key));
-                if (!rc && strspn(item.key, "0123456789abcdef") != 64) rc = -1;
-                if (!rc) rc = osk_input(ui_string(settings, "Отпечаток SHA-256 (64 символа)", "SHA-256 fingerprint (64 characters)"), item.fingerprint, sizeof(item.fingerprint));
-                if (!rc && strspn(item.fingerprint, "0123456789abcdef") != 64) rc = -1;
+                int rc = osk_input(item.mode == HUB_HOME ? ui_string(settings, "IPv4 домашнего хаба", "Home hub IPv4") :
+                                   ui_string(settings, "Домен или IPv4 сервера HTTPS", "HTTPS server domain or IPv4"),
+                                   item.host, sizeof(item.host));
+                if (!rc && !(item.mode == HUB_HOME ? home_hub_address(item.host) : home_hub_hostname(item.host))) rc = -1;
+                if (!rc && item.mode == HUB_CLOSED) {
+                    rc = osk_input(ui_string(settings, "Код из 8 цифр или ключ хаба", "8-digit code or hub key"), credential, sizeof(credential));
+                    if (!rc && !((strlen(credential) == 8 && strspn(credential, "0123456789") == 8) ||
+                                 strspn(credential, "0123456789abcdef") == 64)) rc = -1;
+                }
                 init_display(&view);
                 previous = 0xffffffffu;
                 if (!rc) {
-                    for (index = 0; index < count && strcmp(updated.entries[index].host, item.host); ++index) {}
+                    for (index = 0; index < count; ++index) {
+                        HubEntry *existing = &updated.entries[index];
+                        if (!strcmp(existing->host, item.host) && ((existing->mode <= HUB_HOME) == (item.mode <= HUB_HOME))) break;
+                    }
                     if (index == HOME_HUB_LIMIT) rc = -1;
+                    else if (https_hub_pair(item.host, item.mode != HUB_HOME, credential, item.key, item.fingerprint)) rc = -2;
                     else {
                         updated.entries[index] = item;
                         if (index == count) ++updated.count;
                         changed = 1;
                     }
                 }
-                view.hub_notice = rc < 0;
+                view.hub_notice = rc == -2 ? 3 : rc < 0;
+                secret_clear(credential, sizeof(credential));
                 secret_clear(&item, sizeof(item));
             }
             if (changed) {
@@ -759,6 +779,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 if (view.option == SET_HUBS) {
                     view.show_hubs = 1;
                     view.hub_selection = 0;
+                    view.hub_mode = HUB_HOME;
                     view.hub_notice = home_hubs_load(settings->executable, &view.hubs) ? 2 : 0;
                     continue;
                 }

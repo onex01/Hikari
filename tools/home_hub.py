@@ -4,7 +4,6 @@
 import argparse
 import base64
 import binascii
-import hashlib
 import hmac
 import ipaddress
 import json
@@ -114,15 +113,37 @@ def resolve_kodik(source):
 
 
 class Hub:
-    def __init__(self, directory, key, encode):
+    def __init__(self, directory, key, encode, mode="closed", pairing=None):
         self.directory = directory
         self.key = key
         self.encode = encode
+        self.mode = mode
+        self.pairing = pairing
         self.lock = threading.Lock()
         self.jobs = {}
         self.active = None
         self.stopping = threading.Event()
         self.worker = None
+
+    def allowed(self, address, authorization):
+        if self.mode == "home":
+            return any(ipaddress.ip_address(address) in network for network in LAN)
+        if self.mode == "open":
+            return True
+        return hmac.compare_digest(authorization, b"Bearer " + self.key)
+
+    def redeem(self, code):
+        with self.lock:
+            if self.mode != "closed" or not self.pairing:
+                return 404, b""
+            expected, expires, tries = self.pairing
+            if time.monotonic() >= expires or not tries:
+                return 410, b""
+            if not hmac.compare_digest(code, expected):
+                self.pairing = expected, expires, tries - 1
+                return 403, b""
+            self.pairing = None
+            return 200, self.key
 
     def submit(self, source):
         if not valid_source(source):
@@ -206,10 +227,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.close_connection = True  # A rejected request may still have an unread body.
         hub = self.server.hub
+        auth = self.headers.get("Authorization", "").encode("latin-1")
+        if self.path == "/check":
+            if self.headers.get("Content-Length", "0") != "0":
+                return self.reply(400)
+            if not hub.allowed(self.client_address[0], auth):
+                return self.reply(401)
+            return self.reply(200, b"hikari-hub")
+        if self.path == "/pair":
+            if self.headers.get("Content-Length", "") != "8":
+                return self.reply(400)
+            code = self.rfile.read(8)
+            if len(code) != 8 or not code.isdigit():
+                return self.reply(400)
+            return self.reply(*hub.redeem(code))
         if self.path != "/jobs":
             return self.reply(404)
-        auth = self.headers.get("Authorization", "").encode("latin-1")
-        if not hmac.compare_digest(auth, b"Bearer " + hub.key):
+        if not hub.allowed(self.client_address[0], auth):
             return self.reply(401)
         length = self.headers.get("Content-Length", "")
         if not re.fullmatch(r"[0-9]{1,3}", length) or not 1 <= int(length) < 512:
@@ -221,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(status, f"/jobs/{identity}/index.m3u8".encode() if identity else b"")
 
     def do_GET(self):
+        if self.server.hub.mode == "home" and not self.server.hub.allowed(self.client_address[0], b""):
+            return self.reply(403)
         match = JOB_PATH.fullmatch(self.path)
         if not match:
             return self.reply(404)
@@ -272,38 +308,45 @@ class Server(ThreadingHTTPServer):
             print(f"Home hub: request failed ({type(error).__name__}).", flush=True)
 
 
-def pairing_fingerprint(state):
-    certificate = (state / "home-hub.pem").read_text(encoding="ascii")
-    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
-
-
-def prepare_pairing(state, host, issue_certificate):
-    if not any(ipaddress.IPv4Address(host) in network for network in LAN):
+def prepare_pairing(state, host, issue_certificate, mode="home", tls_certificate=None, tls_key=None):
+    if mode == "home" and not any(ipaddress.IPv4Address(host) in network for network in LAN):
         raise ValueError("Use a private LAN IPv4 address (RFC 1918).")
+    if bool(tls_certificate) != bool(tls_key):
+        raise ValueError("Provide both --certificate and --private-key.")
+    if mode != "home" and not tls_certificate and host != "127.0.0.1":
+        raise ValueError("Provide a trusted HTTPS certificate or bind to 127.0.0.1 behind an HTTPS reverse proxy.")
     state.mkdir(parents=True, exist_ok=True)
     config = state / "home-hub.txt"
     certificate = state / "home-hub.pem"
     private_key = state / "server-key.pem"
     if not config.exists():
-        issue_certificate(host, certificate, private_key)
         config.write_text(f"{host} {secrets.token_hex(32)}\n", encoding="ascii")
     saved_host, key = config.read_text(encoding="ascii").split()
     if saved_host != host:
         raise ValueError("Use the original LAN address or a new state directory for pairing.")
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise ValueError("Invalid pairing key in home-hub.txt.")
+    if mode == "home" and not tls_certificate and not (certificate.exists() and private_key.exists()):
+        issue_certificate(host, certificate, private_key)
+    if mode != "home" and not tls_certificate:
+        return key.encode("ascii"), None
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(certificate, private_key)
+    context.load_cert_chain(tls_certificate or certificate, tls_key or private_key)
     return key.encode("ascii"), context
 
 
-def serve(state, host, pairing, encode, stop):
+def serve(state, host, pairing, encode, stop, mode="home", pin=None):
     key, context = pairing
-    with tempfile.TemporaryDirectory(prefix="jobs-", dir=state) as directory, Server((host, 8443), Handler) as server:
-        server.hub = Hub(Path(directory), key, encode)
-        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-        print(f"Home hub listening on https://{host}:8443", flush=True)
+    port = 8443 if mode == "home" else 443 if context else 8080
+    with tempfile.TemporaryDirectory(prefix="jobs-", dir=state) as directory, Server((host, port), Handler) as server:
+        pairing_code = (pin, time.monotonic() + 300, 5) if pin else None
+        server.hub = Hub(Path(directory), key, encode, mode, pairing_code)
+        if context:
+            server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        print(f"Hikari hub ({mode}) listening on {host}:{port}", flush=True)
+        if pin:
+            print(f"PSP pairing code: {pin.decode()} (valid for 5 minutes, one use)", flush=True)
         server.timeout = 0.5
         try:
             while not stop():
@@ -355,20 +398,32 @@ def process_encoder(ffmpeg, ca_file=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True, type=ipaddress.IPv4Address, help="private LAN IPv4 of this PC/phone")
+    parser.add_argument("--host", required=True, type=ipaddress.IPv4Address, help="IPv4 address to bind")
     parser.add_argument("--state", default=Path.home() / ".hikari-hub", type=Path)
-    args = parser.parse_args()
+    args = hub_options(parser).parse_args()
     if not shutil.which("ffmpeg") or not shutil.which("openssl"):
         parser.error("FFmpeg and OpenSSL are required")
     os.umask(0o077)
     host = str(args.host)
     try:
-        pairing = prepare_pairing(args.state, host, openssl_certificate)
-        print(f"Copy home-hub.txt and home-hub.pem from {args.state} to Hikari/config/ on PSP.", flush=True)
-        print(f"PSP pairing — IPv4: {host}; key: {pairing[0].decode()}; SHA-256: {pairing_fingerprint(args.state)}", flush=True)
-        serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False)
+        pairing = prepare_pairing(args.state, host, openssl_certificate, args.mode, args.certificate, args.private_key)
+        serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False, args.mode, pairing_code(args))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Home hub: {error}\n")
+
+
+def hub_options(parser):
+    parser.add_argument("--mode", choices=("home", "open", "closed"), default="home")
+    parser.add_argument("--certificate", type=Path, help="public HTTPS certificate with chain (PEM)")
+    parser.add_argument("--private-key", type=Path, help="private key for the public HTTPS certificate (PEM)")
+    parser.add_argument("--pair-code", action="store_true", help="issue a one-time code at startup in closed mode")
+    return parser
+
+
+def pairing_code(args):
+    if args.pair_code and args.mode != "closed":
+        raise ValueError("--pair-code requires --mode closed.")
+    return f"{secrets.randbelow(100000000):08d}".encode("ascii") if args.pair_code else None
 
 
 if __name__ == "__main__":

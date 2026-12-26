@@ -25,6 +25,23 @@ int home_hub_address(const char *host)
     return !strcmp(canonical, host);
 }
 
+int home_hub_hostname(const char *host)
+{
+    if (!*host || strlen(host) >= sizeof(((HubEntry *)0)->host)) return 0;
+    size_t label = 0;
+    for (const char *p = host; ; ++p) {
+        char c = *p;
+        if (c == '.' || !c) {
+            if (!label || p[-1] == '-') return 0;
+            if (!c) return 1;
+            label = 0;
+        } else {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  (c == '-' && label)) || ++label > 63) return 0;
+        }
+    }
+}
+
 int home_hubs_load(const char *executable, HubList *list)
 {
     *list = (HubList){0};
@@ -41,17 +58,31 @@ int home_hubs_load(const char *executable, HubList *list)
         file = fopen(path, "r");
     }
     if (!file) return errno == ENOENT ? 0 : -1;
-    char line[160];
+    char line[280];
     int rc = 0;
     while (fgets(line, sizeof(line), file)) {
         HubEntry item = {0};
         char tail;
-        int n = sscanf(line, "%15[0-9.] %64[0-9a-f] %64[a-z0-9] %c", item.host, item.key, item.fingerprint, &tail);
+        int n;
+        if (line[0] >= '0' && line[0] <= '3' && line[1] == ' ') {
+            item.mode = line[0] - '0';
+            n = sscanf(line + 2, "%127s %64s %64s %c", item.host, item.key, item.fingerprint, &tail);
+        } else n = sscanf(line, "%127s %64s %64s %c", item.host, item.key, item.fingerprint, &tail);
         int old_certificate = !strcmp(item.fingerprint, "legacy");
-        if (list->count == HOME_HUB_LIMIT || !home_hub_address(item.host) || strlen(item.key) != 64 ||
-            (legacy ? n != 2 : n != 3 || (!old_certificate &&
-             strspn(item.fingerprint, "0123456789abcdef") != 64))) { rc = -1; break; }
+        int has_key = strspn(item.key, "0123456789abcdef") == 64;
+        int has_pin = strspn(item.fingerprint, "0123456789abcdef") == 64;
+        int valid = 0;
+        if (legacy) valid = n == 2 && item.mode == HUB_PINNED && has_key && home_hub_address(item.host);
+        else if (n == 3) {
+            if (item.mode == HUB_PINNED) valid = has_key && home_hub_address(item.host) && (old_certificate || has_pin);
+            else if (item.mode == HUB_HOME) valid = home_hub_address(item.host) && has_pin && !strcmp(item.key, "-");
+            else if (item.mode == HUB_OPEN) valid = home_hub_hostname(item.host) && !strcmp(item.key, "-") && !strcmp(item.fingerprint, "-");
+            else if (item.mode == HUB_CLOSED) valid = home_hub_hostname(item.host) && has_key && !strcmp(item.fingerprint, "-");
+        }
+        if (list->count == HOME_HUB_LIMIT || !valid) { rc = -1; break; }
         if (old_certificate) item.fingerprint[0] = 0;
+        if (!strcmp(item.key, "-")) item.key[0] = 0;
+        if (!strcmp(item.fingerprint, "-")) item.fingerprint[0] = 0;
         list->entries[list->count++] = item;
     }
     if (ferror(file)) rc = -1;
@@ -70,7 +101,8 @@ int home_hubs_save(const char *executable, const HubList *list)
     int rc = 0;
     for (int i = 0; i < list->count; ++i) {
         const HubEntry *item = &list->entries[i];
-        if (fprintf(file, "%s %s %s\n", item->host, item->key, item->fingerprint[0] ? item->fingerprint : "legacy") < 0) rc = -1;
+        if (fprintf(file, "%d %s %s %s\n", item->mode, item->host, item->key[0] ? item->key : "-",
+                    item->fingerprint[0] ? item->fingerprint : item->mode == HUB_PINNED ? "legacy" : "-") < 0) rc = -1;
     }
     if (fclose(file) || rc) { remove(temp); return -1; }
     if (!rename(temp, path)) return 0;

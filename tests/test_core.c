@@ -324,6 +324,8 @@ static void hub_settings_tests(void)
     HubList saved = {0}, read;
     assert(!home_hubs_load(executable, &read) && !read.count);
     assert(!home_hub_address("192.168.001.5") && !home_hub_address("8.8.8.8"));
+    assert(home_hub_hostname("hub.example.net") && home_hub_hostname("203.0.113.10"));
+    assert(!home_hub_hostname("https://hub.example.net") && !home_hub_hostname("hub..example.net"));
     strcpy(saved.entries[0].host, "192.168.1.154");
     memset(saved.entries[0].key, 'a', 64);
     saved.count = 1;
@@ -336,6 +338,20 @@ static void hub_settings_tests(void)
     assert(!home_hubs_save(executable, &saved));
     assert(!home_hubs_load(executable, &read) && read.count == 2 &&
            !strcmp(read.entries[1].fingerprint, saved.entries[1].fingerprint));
+    saved.entries[0].mode = HUB_OPEN;
+    strcpy(saved.entries[0].host, "hub.example.net");
+    saved.entries[0].key[0] = 0;
+    saved.entries[1].mode = HUB_HOME;
+    saved.entries[1].key[0] = 0;
+    saved.entries[2].mode = HUB_CLOSED;
+    strcpy(saved.entries[2].host, "closed.example.net");
+    memset(saved.entries[2].key, 'a', 64);
+    saved.count = 3;
+    assert(!home_hubs_save(executable, &saved));
+    assert(!home_hubs_load(executable, &read) && read.count == 3);
+    assert(read.entries[0].mode == HUB_OPEN && !strcmp(read.entries[0].host, "hub.example.net") &&
+           read.entries[1].mode == HUB_HOME && read.entries[2].mode == HUB_CLOSED &&
+           !strcmp(read.entries[2].key, saved.entries[2].key));
     saved.count = 0;
     assert(!home_hubs_save(executable, &saved));
     assert(!home_hubs_load(executable, &read) && !read.count);
