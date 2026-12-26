@@ -59,7 +59,7 @@ cmake --preset psp -B build-preset-psp-validation -DTILEFINCH_PSP_VALIDATION_LOG
 cmake --build build-preset-psp-validation -j8 --target psp-browser-script
 ```
 
-Это экспериментальная сборка: секция `.text` на 5116 байт больше обычного
+Это экспериментальная сборка: секция `.text` на 4520 байт больше обычного
 лимита отладки Tilefinch. Скопируйте из каталога сборки `EBOOT.PBP`, `roots.pem`, `fonts/`, `tilefinch-wasm.prx`
 и `tilefinch-voice.prx` в `Hikari/cache/tilefinch/`. После копирования создайте
 там `hikari-player.txt`. Диагностика плеера пишется в `tilefinch-validation.txt`
