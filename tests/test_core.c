@@ -49,6 +49,33 @@ static int capture_bytes(void *context, const unsigned char *bytes, size_t size)
     return 0;
 }
 
+static void http_keep_alive_tests(void)
+{
+    static const struct { const char *text; int reusable, io; } cases[] = {
+        { "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 1, 0 },
+        { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Test: yes\r\n\r\n", 1, 0 },
+        { "HTTP/1.1 200 OK\r\nConnection: Keep-Alive,\tCLOSE \r\nContent-Length: 3\r\n\r\nabc", 0, 0 },
+        { "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc", 0, 0 },
+        { "HTTP/1.1 200 OK\r\n\r\nabc", 0, 0 },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc EXTRA", 0, 0 },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na", 0, -7 },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc", 0, 0 },
+        { "HTTP/1.1 101 Switching Protocols\r\n\r\n", 0, 0 },
+        { "HTTP/1.1 204 No Content\r\n\r\n", 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const char *text = cases[i].text;
+        Input input = { text, strlen(text), 0, 1024, cases[i].io };
+        HttpResponse response;
+        char body[3];
+        int io;
+        const char *message = http_read_response(read_input, &input, &response, body, sizeof(body), &io);
+        assert(response.reusable == cases[i].reusable);
+        assert(io == cases[i].io);
+        if (response.reusable) assert(!message && input.pos == input.length);
+    }
+}
+
 static void http_range_tests(void)
 {
     static const char good[] = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/7\r\n"
@@ -382,6 +409,7 @@ static void demux_tests(void)
 int main(void)
 {
     hub_settings_tests();
+    http_keep_alive_tests();
     http_range_tests();
     demux_tests();
     api_json_init();

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <pspkernel.h>
+#include <pspnet_apctl.h>
 #include <pspnet_inet.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/asn1.h>
@@ -39,7 +40,7 @@ typedef struct {
     atomic_int cancelled;
     int (*interrupt)(void *);
     void *interrupt_context;
-    int media;
+    int media, peer_eof;
     uint64_t deadline_us;
     mbedtls_ssl_context ssl;
 } Connection;
@@ -110,10 +111,14 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
             return MBEDTLS_ERR_SSL_TIMEOUT;
         rc = mbedtls_ssl_read(&connection->ssl, buffer, capacity);
     } while (retry_io(connection, &rc));
-    return rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ? 0 : rc;
+    if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+        connection->peer_eof = 1;
+        return 0;
+    }
+    return rc;
 }
 
-enum { FORM, JSON, SEARCH_JSON, IMAGE, PROVIDER_PAGE };
+enum { IMAGE = API_JSON + 1, PROVIDER_PAGE };
 
 struct MediaConnection {
     Connection connection;
@@ -127,6 +132,11 @@ struct MediaConnection {
     char hub_pin[65];
     char viewer[33];
 };
+
+enum { API_IDLE_US = 30000000, API_LIFETIME_US = 120000000, API_REQUEST_LIMIT = 32 };
+static MediaConnection api_session = { .connection.fd = -1 };
+static uint64_t api_opened_us, api_last_used_us;
+static unsigned int api_requests;
 
 static int hub_fingerprint(const mbedtls_x509_crt *certificate, char hex[65])
 {
@@ -179,6 +189,32 @@ static void disconnect(MediaConnection *session)
     mbedtls_ctr_drbg_free(&session->drbg);
     session->connection.fd = -1;
     session->host[0] = 0;
+}
+
+void https_api_close(void)
+{
+    disconnect(&api_session);
+    api_requests = 0;
+}
+
+void https_api_maintain(void)
+{
+    if (api_session.connection.fd < 0) return;
+    uint64_t now = sceKernelGetSystemTimeWide();
+    int state;
+    if (now - api_last_used_us >= API_IDLE_US || now - api_opened_us >= API_LIFETIME_US ||
+        sceNetApctlGetState(&state) < 0 || state != PSP_NET_APCTL_STATE_GOT_IP)
+        https_api_close();
+}
+
+static void close_stale_api(void)
+{
+    https_api_maintain();
+    if (api_session.connection.fd < 0) return;
+    SceNetInetPollfd socket = { .fd = api_session.connection.fd, .events = SCE_NET_INET_POLLIN };
+    /* No response should be pending between requests. Readability can also mean EOF. */
+    if (mbedtls_ssl_check_pending(&api_session.connection.ssl) || sceNetInetPoll(&socket, 1, 0) != 0)
+        https_api_close();
 }
 
 static int connect_tls(MediaConnection *session, const char *host, int timeout,
@@ -296,14 +332,10 @@ static int request_https(const char *host, const char *path, const char *form, i
 {
     *response = (HttpResponse){0};
 
-    MediaConnection session = { .connection.fd = -1 };
-    Connection *connection = &session.connection;
-    int rc = connect_tls(&session, host, kind >= IMAGE ? ASSET_TIMEOUT_US : TLS_TIMEOUT_US,
-                         diagnostic, diagnostic_size);
-    if (rc) {
-        disconnect(&session);
-        return rc;
-    }
+    int api = kind < IMAGE;
+    MediaConnection asset = { .connection.fd = -1 };
+    MediaConnection *session = api ? &api_session : &asset;
+    Connection *connection = &session->connection;
     char request[4096];
     const char *phase = "HTTPS request write";
     char content_headers[128] = "";
@@ -311,65 +343,74 @@ static int request_https(const char *host, const char *path, const char *form, i
     if (form != NULL)
         snprintf(content_headers, sizeof(content_headers),
                   "Content-Type: %s\r\nContent-Length: %zu\r\n%s",
-                  kind == FORM ? "application/x-www-form-urlencoded" : "application/json", form_length,
-                  kind == SEARCH_JSON ? "API-Version: v2\r\n" : "");
+                  kind == API_FORM || kind == API_READ ? "application/x-www-form-urlencoded" : "application/json",
+                  form_length, kind == API_SEARCH_JSON ? "API-Version: v2\r\n" : "");
     int request_length = snprintf(request, sizeof(request),
          "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
          "Accept-Encoding: identity\r\nUser-Agent: Hikari/" HIKARI_VERSION " (PSP)\r\n"
-        "Connection: close\r\n%s\r\n%s", form != NULL ? "POST" : "GET", path,
+         "Connection: %s\r\n%s\r\n%s", form != NULL ? "POST" : "GET", path,
           host, kind == IMAGE ? "image/jpeg" : kind == PROVIDER_PAGE ? "text/html" : "application/json",
-          content_headers, form != NULL ? form : "");
+          api ? "keep-alive" : "close", content_headers, form != NULL ? form : "");
     if (request_length < 0 || (size_t)request_length >= sizeof(request)) {
         snprintf(diagnostic, diagnostic_size, "HTTPS request exceeds size limit");
-        rc = -E2BIG;
-        goto done;
+        mbedtls_platform_zeroize(request, sizeof(request));
+        return -E2BIG;
     }
-    connection->deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
-    rc = write_request(connection, request, request_length);
-    if (rc) goto tls_error;
-    phase = "HTTPS response read";
-    connection->deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
-    const char *message = http_read_response(read_https, connection, response, body, capacity, &rc);
-    if (rc < 0)
-        goto tls_error;
-    if (message != NULL) {
-        snprintf(diagnostic, diagnostic_size, "%s", message);
-        rc = -EPROTO;
-        goto done;
-    }
-    diagnostic[0] = '\0';
-    goto done;
 
-tls_error: {
-        char details[96];
-        mbedtls_strerror(rc, details, sizeof(details));
-        snprintf(diagnostic, diagnostic_size, "%s: %s", phase, details);
-        if (rc >= 0)
-            rc = -EIO;
+    uint64_t started = sceKernelGetSystemTimeWide();
+    if (api) close_stale_api();
+    int reused = connection->fd >= 0;
+    int retried = 0;
+    int timeout = api ? HTTP_TIMEOUT_US : ASSET_TIMEOUT_US;
+    int rc;
+    for (;;) {
+        if (connection->fd < 0) {
+            rc = connect_tls(session, host, api ? TLS_TIMEOUT_US : ASSET_TIMEOUT_US,
+                             diagnostic, diagnostic_size);
+            if (rc) break;
+            if (api) api_opened_us = sceKernelGetSystemTimeWide();
+        }
+        connection->peer_eof = 0;
+        connection->deadline_us = sceKernelGetSystemTimeWide() + timeout;
+        rc = write_request(connection, request, request_length);
+        const char *message = NULL;
+        if (!rc) {
+            phase = "HTTPS response read";
+            connection->deadline_us = sceKernelGetSystemTimeWide() + timeout;
+            message = http_read_response(read_https, connection, response, body, capacity, &rc);
+        }
+        if (reused && !retried && kind == API_READ && !form && !response->status &&
+            (rc < 0 || connection->peer_eof)) {
+            https_api_close();
+            retried = 1;
+            phase = "HTTPS request write";
+            continue;
+        }
+        if (rc < 0) {
+            char details[96];
+            mbedtls_strerror(rc, details, sizeof(details));
+            snprintf(diagnostic, diagnostic_size, "%s: %s", phase, details);
+        } else if (message) {
+            snprintf(diagnostic, diagnostic_size, "%s", message);
+            rc = -EPROTO;
+        } else diagnostic[0] = '\0';
+        break;
     }
-done:
     diagnostics_sample_heap();
     mbedtls_platform_zeroize(request, sizeof(request));
-    disconnect(&session);
+    if (api) {
+        api_last_used_us = sceKernelGetSystemTimeWide();
+        hikari_log("API HTTPS: %s, %u ms", retried ? "reconnected" : reused ? "reused" : "new",
+                   (unsigned int)((api_last_used_us - started) / 1000));
+        if (rc || !response->reusable || ++api_requests >= API_REQUEST_LIMIT) https_api_close();
+    } else disconnect(session);
     return rc;
 }
 
-int https_api_request(const char *path, const char *form, HttpResponse *response,
+int https_api_request(ApiRequest kind, const char *path, const char *form, HttpResponse *response,
                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
 {
-    return request_https(API_HOST, path, form, FORM, response, body, capacity, diagnostic, diagnostic_size);
-}
-
-int https_api_search(const char *path, const char *json, HttpResponse *response,
-                     char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
-{
-    return request_https(API_HOST, path, json, SEARCH_JSON, response, body, capacity, diagnostic, diagnostic_size);
-}
-
-int https_api_post(const char *path, const char *json, HttpResponse *response,
-                   char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
-{
-    return request_https(API_HOST, path, json, JSON, response, body, capacity, diagnostic, diagnostic_size);
+    return request_https(API_HOST, path, form, kind, response, body, capacity, diagnostic, diagnostic_size);
 }
 
 int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,

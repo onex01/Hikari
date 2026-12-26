@@ -489,6 +489,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     view.settings = settings;
     const Release *items[CATALOG_LIMIT];
     unsigned int previous = 0xffffffffu;
+    unsigned int network_frames = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
     init_display(&view);
     for (;;) {
@@ -543,6 +544,10 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         while (!pressed) {
             SceCtrlData pad;
             if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
+            if (++network_frames >= 60) {
+                network_frames = 0;
+                https_api_maintain();
+            }
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
             if (!pressed && (artwork_poll() || (view.debug && ++idle_frames >= 20))) {

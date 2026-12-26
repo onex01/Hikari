@@ -55,7 +55,7 @@ static int exit_thread(SceSize args, void *argp)
 }
 
 /* Never log path, form, response bodies or JSON parser error pointers. */
-static cJSON *request_json(const char *stage, const char *path, const char *form, int quiet, int search)
+static cJSON *request_json(const char *stage, const char *path, const char *form, int quiet, ApiRequest kind)
 {
     void (*message)(const char *, ...) = quiet ? hikari_log : report;
     char *body = malloc(HTTP_BODY_LIMIT + 1);
@@ -63,12 +63,8 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
     diagnostics_sample_heap();
     HttpResponse response;
     char diagnostic[160];
-    int rc = search == 2 ? https_api_post(path, form, &response, body, HTTP_BODY_LIMIT,
-                                        diagnostic, sizeof(diagnostic)) :
-                      search ? https_api_search(path, form, &response, body, HTTP_BODY_LIMIT,
-                                       diagnostic, sizeof(diagnostic)) :
-                      https_api_request(path, form, &response, body, HTTP_BODY_LIMIT,
-                                        diagnostic, sizeof(diagnostic));
+    int rc = https_api_request(kind, path, form, &response, body, HTTP_BODY_LIMIT,
+                               diagnostic, sizeof(diagnostic));
     message("%s: transport %d, HTTP %d", stage, rc, response.status);
     if (rc != 0) message("%s", diagnostic);
     cJSON *root = NULL;
@@ -84,14 +80,14 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
 }
 
 static cJSON *authenticated_request(const char *stage, const char *route, const char *token,
-                                    const char *body, int quiet, int search)
+                                    const char *body, int quiet, ApiRequest kind)
 {
     char encoded[TOKEN_CAPACITY * 3], path[TOKEN_CAPACITY * 3 + 128];
     if (url_encode(token, encoded, sizeof(encoded))) return NULL;
     int length = snprintf(path, sizeof(path), "%s%ctoken=%s", route, strchr(route, '?') ? '&' : '?', encoded);
     cJSON *root = NULL;
     if (length >= 0 && (size_t)length < sizeof(path))
-        root = request_json(stage, path, body, quiet, search);
+        root = request_json(stage, path, body, quiet, kind);
     secret_clear(encoded, sizeof(encoded));
     secret_clear(path, sizeof(path));
     return root;
@@ -99,7 +95,7 @@ static cJSON *authenticated_request(const char *stage, const char *route, const 
 
 static int check_token(const char *token, Profile *profile)
 {
-    cJSON *root = authenticated_request("Verify login", "/profile/info", token, NULL, 0, 0);
+    cJSON *root = authenticated_request("Verify login", "/profile/info", token, NULL, 0, API_READ);
     int code = -1;
     int parsed = api_code(root, &code);
     if (parsed == 0 && code == 0) api_profile(root, profile);
@@ -112,7 +108,7 @@ static int fetch_profile(const char *token, int id, Profile *profile)
 {
     char route[64];
     snprintf(route, sizeof(route), "/profile/%d", id);
-    cJSON *root = authenticated_request("Profile", route, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Profile", route, token, NULL, 1, API_READ);
     const cJSON *self = cJSON_GetObjectItemCaseSensitive(root, "is_my_profile");
     int own_profile = cJSON_IsTrue(self);
     Profile candidate = *profile;
@@ -148,7 +144,7 @@ static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
         url_encode(password, encoded_password, sizeof(encoded_password))) goto done;
     snprintf(form, sizeof(form), "login=%s&password=%s", encoded_login, encoded_password);
     startup_screen(&settings, "Проверяем вход", "Verifying sign-in", 0);
-    cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, 0);
+    cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, API_FORM);
     int code;
     if (api_code(root, &code) == 0) report("Sign in: API code %d", code);
     rc = api_login_token(root, token);
@@ -162,13 +158,16 @@ done:
     secret_clear(form, sizeof(form));
     if (rc == 0) rc = check_token(token, &candidate);
     if (rc == 0) *profile = candidate;
-    if (rc) report("Sign-in not completed. No authenticated session.");
+    if (rc) {
+        https_api_close();
+        report("Sign-in not completed. No authenticated session.");
+    }
     return rc;
 }
 
 static void resolve_profile(const char *token, Profile *profile)
 {
-    cJSON *root = authenticated_request("Own login", "/profile/preference/login/info", token, "", 1, 0);
+    cJSON *root = authenticated_request("Own login", "/profile/preference/login/info", token, "", 1, API_FORM);
     Profile candidate = *profile;
     int rc = api_profile(root, &candidate);
     cJSON_Delete(root);
@@ -183,7 +182,7 @@ static void resolve_profile(const char *token, Profile *profile)
         cJSON_AddNumberToObject(query, "searchBy", 0)) body = cJSON_PrintUnformatted(query);
     cJSON_Delete(query);
     if (!body) return;
-    root = authenticated_request("Find own profile", "/search/profiles/0", token, body, 1, 1);
+    root = authenticated_request("Find own profile", "/search/profiles/0", token, body, 1, API_SEARCH_JSON);
     secret_clear(body, strlen(body));
     cJSON_free(body);
     int id = api_profile_search_id(root, candidate.login);
@@ -205,6 +204,7 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         if (saved_id > 0) fetch_profile(token, saved_id, profile);
     }
     if (!authenticated) {
+        https_api_close();
         if (file == TOKEN_FILE_OK) report("Token rejected or verification unavailable.");
         secret_clear(token, TOKEN_CAPACITY);
         const char *ru = "Войти в Anixart", *en = "Sign in to Anixart";
@@ -232,7 +232,7 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         profile_id_save(executable, token, profile->id);
     }
     active_profile_id = profile->id;
-    cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, 0);
+    cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, API_READ);
     int code;
     if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
     int rc = api_catalog(root, catalog);
@@ -255,7 +255,7 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     char route[96];
     char *body = NULL;
     const char *post = NULL;
-    int mode = 0;
+    ApiRequest kind = API_READ;
     if (list == SEARCH) {
         cJSON *data = cJSON_CreateObject();
         if (data && cJSON_AddStringToObject(data, "query", query) &&
@@ -264,18 +264,20 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
         cJSON_Delete(data);
         if (!body) return -1;
         post = body;
-        mode = 1;
+        kind = API_SEARCH_JSON;
         snprintf(route, sizeof(route), "/search/releases/%d", page);
     } else if (list == MORE_RECOMMENDED) {
         snprintf(route, sizeof(route), "/discover/recommendations/%d?previous_page=%d", page, page - 1);
         post = "";
+        kind = API_FORM;
     } else if (list == MORE_WATCHING) {
         snprintf(route, sizeof(route), "/discover/watching/%d", page);
         post = "";
+        kind = API_FORM;
     } else if (list == MORE_RELEASES) {
         snprintf(route, sizeof(route), "/filter/%d", page);
         post = "{\"sort\":3}";
-        mode = 2;
+        kind = API_JSON;
     } else if (list == FAVORITES) {
         snprintf(route, sizeof(route), "/favorite/all/%d?sort=1&filter_announce=0", page);
     } else if (list == HISTORY) {
@@ -286,7 +288,7 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     const char *stage = list == SEARCH ? "Search" : list == FAVORITES ? "Favorites" :
                         list == HISTORY ? "History" : list >= MORE_RECOMMENDED ? "Discovery page" : "Bookmarks";
     hikari_log("%s: list %d, page %d", stage, list, page);
-    cJSON *root = authenticated_request(stage, route, token, post, 1, mode);
+    cJSON *root = authenticated_request(stage, route, token, post, 1, kind);
     cJSON_free(body);
     int code;
     if (api_code(root, &code) == 0) hikari_log("%s: API code %d", stage, code);
@@ -303,7 +305,7 @@ static int load_details(const char *token, int id, ReleaseDetails *details)
 {
     char route[96];
     snprintf(route, sizeof(route), "/release/%d", id);
-    cJSON *root = authenticated_request("Release", route, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Release", route, token, NULL, 1, API_READ);
     int rc = api_release_details(root, id, details);
     cJSON_Delete(root);
     return rc;
@@ -313,7 +315,7 @@ static int load_comments(const char *token, int id, int page, ReleaseComment *co
 {
     char route[96];
     snprintf(route, sizeof(route), "/release/comment/all/%d/%d", id, page);
-    cJSON *root = authenticated_request("Comments", route, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Comments", route, token, NULL, 1, API_READ);
     int result = 0;
     while ((size_t)result < capacity) {
         int rc = api_release_comment(root, (size_t)result, &comments[result]);
@@ -332,7 +334,7 @@ static int change_bookmark(const char *token, int id, int old_status, int new_st
     char route[96];
     snprintf(route, sizeof(route), "/profile/list/%s/%d/%d", new_status ? "add" : "delete",
              new_status ? new_status : old_status, id);
-    cJSON *root = authenticated_request("Update bookmark", route, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Update bookmark", route, token, NULL, 1, API_FORM);
     int code;
     int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
     cJSON_Delete(root);
@@ -356,7 +358,7 @@ static int video_choices(const char *token, Playback *video)
         array = "episodes";
         key = "position";
     }
-    cJSON *root = authenticated_request("Episode list", path, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Episode list", path, token, NULL, 1, API_READ);
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, array);
     int code, count = 0;
     if (api_code(root, &code) != 0 || code != 0 || !cJSON_IsArray(items)) count = -1;
@@ -381,7 +383,7 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
 {
     char path[96], provider[VIDEO_URL_SIZE];
     snprintf(path, sizeof(path), "/episode/target/%d/%d/%d", video->release, video->source, video->episode);
-    cJSON *root = authenticated_request("Episode target", path, token, NULL, 1, 0);
+    cJSON *root = authenticated_request("Episode target", path, token, NULL, 1, API_READ);
     const cJSON *episode = cJSON_GetObjectItemCaseSensitive(root, "episode");
     const cJSON *link = cJSON_GetObjectItemCaseSensitive(episode, "url");
     int code, valid = api_code(root, &code) == 0 && code == 0 && cJSON_IsString(link) && playback_url_valid(link->valuestring);
@@ -415,6 +417,7 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
 
 static int launch_video(const char *url, const Playback *video)
 {
+    https_api_close();
     hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
@@ -499,6 +502,7 @@ int main(int argc, char *argv[])
                                              video_choices, video_url, launch_video };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
+            https_api_close();
             artwork_stop();
             if (ui_status < 0) report("Could not initialize the UI font.");
             if (ui_status != UI_LOGOUT) break;
@@ -509,6 +513,7 @@ int main(int argc, char *argv[])
             ui_status = 0;
             session = load_catalog(executable, &catalog, token, &profile);
         }
+        https_api_close();
         psp_net_stop();
     }
 

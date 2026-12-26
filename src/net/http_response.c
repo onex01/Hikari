@@ -107,6 +107,20 @@ static int read_range(char *value, HttpResponse *response)
     return 0;
 }
 
+static int connection_closes(const char *value)
+{
+    while (*value) {
+        value += strspn(value, " ,\t");
+        size_t length = strcspn(value, ",");
+        size_t token_length = length;
+        while (token_length && (value[token_length - 1] == ' ' || value[token_length - 1] == '\t'))
+            --token_length;
+        if (token_length == 5 && !strncasecmp(value, "close", 5)) return 1;
+        value += length;
+    }
+    return 0;
+}
+
 static const char *read_response(Reader *reader, HttpResponse *response, char *body, size_t capacity,
                                  const HttpRange *range)
 {
@@ -143,7 +157,7 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
 
         if (reader->sink && !strcasecmp(line, "Content-Range") && read_range(value, response))
             return "Invalid Content-Range";
-        if (!strcasecmp(line, "Connection") && !strcasecmp(value, "close")) response->reusable = 0;
+        if (!strcasecmp(line, "Connection") && connection_closes(value)) response->reusable = 0;
         if (!strcasecmp(line, "Location") && strlen(value) < sizeof(response->location))
             strcpy(response->location, value);
         if (strcasecmp(line, "Transfer-Encoding") == 0) {
@@ -167,8 +181,11 @@ static const char *read_response(Reader *reader, HttpResponse *response, char *b
         }
     }
 
-    if (response->status < 200 || response->status == 204 || response->status == 304)
+    if (response->status < 200 || response->status == 204 || response->status == 304) {
+        if (response->status < 200 || (response->status == 204 && (chunked || content_length)))
+            response->reusable = 0;
         return NULL;
+    }
     if (reader->sink && response->status != (range ? 206 : 200)) {
         response->reusable = 0;
         return NULL;
@@ -235,6 +252,7 @@ const char *http_read_response(HttpRead read, void *context, HttpResponse *respo
     *response = (HttpResponse){0};
     const char *message = read_response(&reader, response, body, capacity, NULL);
     *io_error = reader.error;
+    if (reader.pos != reader.end || message || reader.error) response->reusable = 0;
     /* This staging buffer can contain authentication response bytes. */
     volatile unsigned char *wipe = (volatile unsigned char *)&reader;
     for (size_t i = 0; i < sizeof(reader); ++i) wipe[i] = 0;

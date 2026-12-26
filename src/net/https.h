@@ -3,13 +3,15 @@
 
 #include "http_response.h"
 
-/* Send GET or a form POST to the fixed Anixart host. Buffers exclude the NUL. */
-int https_api_request(const char *path, const char *form, HttpResponse *response,
+typedef enum { API_READ, API_FORM, API_SEARCH_JSON, API_JSON } ApiRequest;
+
+/* Single owner (currently the UI thread). API_READ permits a stale GET retry;
+ * API_FORM also handles writes which Anixart exposes as GET. Buffers exclude the NUL. */
+int https_api_request(ApiRequest kind, const char *path, const char *form, HttpResponse *response,
                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size);
-int https_api_search(const char *path, const char *json, HttpResponse *response,
-                     char *body, size_t capacity, char *diagnostic, size_t diagnostic_size);
-int https_api_post(const char *path, const char *json, HttpResponse *response,
-                   char *body, size_t capacity, char *diagnostic, size_t diagnostic_size);
+/* Release idle connections from the owner's event loop. */
+void https_api_maintain(void);
+void https_api_close(void);
 int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,
                         char *diagnostic, size_t diagnostic_size);
 int https_libria_page(const char *url, HttpResponse *response, char *body, size_t capacity,
