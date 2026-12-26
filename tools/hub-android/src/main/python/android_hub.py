@@ -15,6 +15,9 @@ def run(directory, host, service):
 
     def encode(args, should_stop):
         strings = jarray(jclass("java.lang.String"))(["-ca_file", certifi.where(), *args])
-        return service.encode(strings, should_stop)
+        success = service.encode(strings, should_stop)
+        if not success:
+            print("Home hub: Android FFmpeg did not complete the conversion", flush=True)
+        return success
 
     serve(state, host, pairing, encode, service.shouldStop)

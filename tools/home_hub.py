@@ -21,6 +21,7 @@ import time
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
@@ -46,6 +47,18 @@ def valid_source(source):
             (url.netloc in KODIK_HOSTS and url.path.startswith(("/seria/", "/video/"))))
     except ValueError:
         return False
+
+
+def output_size(directory):
+    total = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                total += entry.stat().st_size
+            except FileNotFoundError:
+                # FFmpeg can rename a temporary segment or playlist during the scan.
+                continue
+    return total
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -174,17 +187,24 @@ class Hub:
         ready = False
         try:
             media = resolve_kodik(source)
-            ready = self.transcode_media(directory, media)
+        except HTTPError as error:
+            print(f"Home hub: provider rejected the request (HTTP {error.code})", flush=True)
         except (OSError, ValueError, HTTPException):
-            pass
+            print("Home hub: could not resolve the provider's video link", flush=True)
+        else:
+            try:
+                ready = self.transcode_media(directory, media)
+            except OSError as error:
+                print(f"Home hub: could not run the encoder or access its output ({type(error).__name__})", flush=True)
         finally:
             with self.lock:
                 self.jobs[identity][1] = "ready" if ready else "failed"
                 self.active = None
-            print("Home hub: episode ready" if ready else "Home hub: source unavailable, FFmpeg failed or job exceeded its limit", flush=True)
+            if ready:
+                print("Home hub: episode ready", flush=True)
 
     def transcode_media(self, directory, source):
-        args = ["-nostdin", "-hide_banner", "-loglevel", "quiet",
+        args = ["-nostdin", "-hide_banner", "-loglevel", "error",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
@@ -199,13 +219,26 @@ class Hub:
         deadline = time.monotonic() + JOB_TIMEOUT
 
         def should_stop():
-            return (self.stopping.wait(0.25) or time.monotonic() >= deadline
-                    or sum(path.stat().st_size for path in directory.iterdir()) >= MAX_BYTES)
+            if self.stopping.wait(0.25):
+                print("Home hub: conversion stopped during shutdown", flush=True)
+                return True
+            if time.monotonic() >= deadline:
+                print("Home hub: conversion exceeded the time limit", flush=True)
+                return True
+            if output_size(directory) >= MAX_BYTES:
+                print("Home hub: conversion exceeded the disk limit", flush=True)
+                return True
+            return False
 
         encoded = self.encode(args, should_stop)
         playlist = directory / "index.m3u8"
-        return (encoded and playlist.is_file() and playlist.stat().st_size <= 128 * 1024
-                and sum(path.stat().st_size for path in directory.iterdir()) <= MAX_BYTES)
+        if not encoded:
+            return False
+        if (not playlist.is_file() or playlist.stat().st_size > 128 * 1024
+                or output_size(directory) > MAX_BYTES):
+            print("Home hub: encoder output is missing or exceeded its size limit", flush=True)
+            return False
+        return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -367,6 +400,23 @@ def openssl_certificate(host, certificate, private_key):
                     "-keyout", private_key, "-out", certificate], check=True, stderr=subprocess.DEVNULL)
 
 
+def read_encoder_errors(stderr, reasons):
+    # Only report fixed categories: FFmpeg errors can include signed URLs.
+    patterns = {
+        "upstream HTTP error": rb"\b(?:http error|server returned)\s+(\d{3})\b",
+        "upstream TLS error": rb"certificate|tls handshake|ssl error",
+        "upstream network error": rb"timed? out|connection reset|connection refused|resolve hostname|network is unreachable",
+        "stream read error": rb"error (?:reading|when loading)|invalid data|input/output error|premature end",
+        "encoder setup error": rb"unknown encoder|error initializing|unrecognized option|matches no streams",
+    }
+    for line in iter(lambda: stderr.readline(4096), b""):
+        line = line.lower()
+        for reason, pattern in patterns.items():
+            match = re.search(pattern, line)
+            if match and reason not in reasons:
+                reasons[reason] = f"{reason} ({match[1].decode('ascii')})" if match.lastindex else reason
+
+
 def process_encoder(ffmpeg, ca_file=None):
     def encode(args, should_stop):
         command = [ffmpeg, *args]
@@ -383,16 +433,24 @@ def process_encoder(ffmpeg, ca_file=None):
             else:
                 env["LD_LIBRARY_PATH"] = original
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, env=env,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+                               stderr=subprocess.PIPE, env=env,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            reasons = {}
+            reader = threading.Thread(target=read_encoder_errors, args=(process.stderr, reasons))
+            reader.start()
             try:
                 while process.poll() is None:
                     if should_stop():
                         return False
+                reader.join()
+                if process.returncode:
+                    detail = ", ".join(reasons.values()) or "unclassified error"
+                    print(f"Home hub: FFmpeg failed (exit {process.returncode}): {detail}", flush=True)
                 return process.returncode == 0
             finally:
                 if process.poll() is None:
                     process.kill()
+                reader.join()
     return encode
 
 
