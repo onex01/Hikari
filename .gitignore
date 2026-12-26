@@ -7,6 +7,8 @@ hikari.log
 token.txt
 token.txt.tmp
 token.txt.bak
+config/profile.txt
+settings.ini
 
 # Editor and OS files
 *~

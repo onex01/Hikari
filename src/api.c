@@ -48,6 +48,26 @@ int token_valid(const char *token)
     return 1;
 }
 
+unsigned int utf8_next(const unsigned char **text)
+{
+    const unsigned char *p = *text;
+    unsigned int cp = *p++;
+    unsigned int bytes = cp >= 0xc2 && cp <= 0xdf ? 1 :
+                         cp >= 0xe0 && cp <= 0xef ? 2 : cp >= 0xf0 && cp <= 0xf4 ? 3 : 0;
+    static const unsigned int minimum[] = { 0, 0x80, 0x800, 0x10000 };
+    if (bytes) {
+        cp &= 0x7f >> (bytes + 1);
+        unsigned int remaining = bytes;
+        while (remaining && (*p & 0xc0) == 0x80) {
+            cp = (cp << 6) | (*p++ & 63);
+            --remaining;
+        }
+        if (remaining || cp < minimum[bytes] || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+    } else if (cp >= 0x80) cp = 0xfffd;
+    *text = p;
+    return cp;
+}
+
 enum { TOKEN_PATH_CAPACITY = 1024 };
 
 static int token_path(const char *executable, const char *suffix, char path[TOKEN_PATH_CAPACITY])
@@ -228,6 +248,31 @@ static void copy_utf8(char *out, size_t capacity, const char *text)
     out[length] = 0;
 }
 
+static void read_text(const cJSON *item, const char *key, char *out, size_t capacity)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(item, key);
+    copy_utf8(out, capacity, cJSON_IsString(value) ? value->valuestring : "");
+}
+
+static void release_fields(const cJSON *item, Release *release)
+{
+    const char *title = ascii_title(item);
+    snprintf(release->title, sizeof(release->title), "%s", title ? title : "");
+    read_text(item, "title_ru", release->title_ru, sizeof(release->title_ru));
+    if (!title && !release->title_ru[0]) {
+        read_text(item, "title_original", release->title_ru, sizeof(release->title_ru));
+        if (!release->title_ru[0]) read_text(item, "title_alt", release->title_ru, sizeof(release->title_ru));
+    }
+    read_text(item, "image", release->image, sizeof(release->image));
+    release->year[0] = 0;
+    const cJSON *year = cJSON_GetObjectItemCaseSensitive(item, "year");
+    if (cJSON_IsString(year) && strlen(year->valuestring) == 4 &&
+        strspn(year->valuestring, "0123456789") == 4)
+        memcpy(release->year, year->valuestring, sizeof(release->year));
+    release->episodes_released = episode_count(item, "episodes_released");
+    release->episodes_total = episode_count(item, "episodes_total");
+}
+
 static void add_releases(const cJSON *array, Catalog *catalog, unsigned int section)
 {
         const cJSON *item;
@@ -259,17 +304,7 @@ static void add_releases(const cJSON *array, Catalog *catalog, unsigned int sect
             Release *release = &catalog->items[catalog->count++];
             release->id = id->valueint;
             release->sections = section;
-            const char *title = ascii_title(item);
-            snprintf(release->title, sizeof(release->title), "%s", title ? title : "[No Latin title]");
-            const cJSON *russian = cJSON_GetObjectItemCaseSensitive(item, "title_ru");
-            copy_utf8(release->title_ru, sizeof(release->title_ru), cJSON_IsString(russian) ? russian->valuestring : "");
-            release->year[0] = 0;
-            const cJSON *year = cJSON_GetObjectItemCaseSensitive(item, "year");
-            if (cJSON_IsString(year) && strlen(year->valuestring) == 4 &&
-                strspn(year->valuestring, "0123456789") == 4)
-                memcpy(release->year, year->valuestring, sizeof(release->year));
-            release->episodes_released = episode_count(item, "episodes_released");
-            release->episodes_total = episode_count(item, "episodes_total");
+            release_fields(item, release);
         }
 }
 
@@ -281,7 +316,11 @@ int api_catalog(const cJSON *root, Catalog *catalog)
     catalog->count = 0;
     catalog->truncated = 0;
     catalog->unavailable = 0;
+    catalog->recommendations_page = -1;
     if (api_code(root, &code) || code != 0) return -1;
+    const cJSON *page = cJSON_GetObjectItemCaseSensitive(root, "recommendations_page");
+    if (cJSON_IsNumber(page) && page->valueint >= 0 && page->valueint < 9999 && page->valueint == page->valuedouble)
+        catalog->recommendations_page = page->valueint;
     for (size_t k = 0; k < 3; ++k) {
         const cJSON *array = cJSON_GetObjectItemCaseSensitive(root, keys[k]);
         if (!array) continue;
@@ -298,6 +337,7 @@ int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_nex
     if (api_code(root, &code) || code != 0) return -1;
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "content");
     if (!items) items = cJSON_GetObjectItemCaseSensitive(root, "releases");
+    if (!items) items = cJSON_GetObjectItemCaseSensitive(root, "recommendations");
     if (!cJSON_IsArray(items)) return -1;
     const cJSON *count = cJSON_GetObjectItemCaseSensitive(root, "total_count");
     *total = cJSON_IsNumber(count) && count->valueint >= 0 && count->valuedouble == count->valueint
@@ -311,9 +351,10 @@ int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_nex
     *has_next = 0;
     if (count_items > 0 && cJSON_IsNumber(pages) && pages->valueint > 0 &&
         pages->valuedouble == pages->valueint)
-        *has_next = page < pages->valueint - 1;
+        *has_next = page < pages->valueint;
     else if (count_items > 0 && *total >= 0)
         *has_next = (long long)(page + 1LL) * count_items < *total;
+    else if (count_items > 0) *has_next = 1;
     return 0;
 }
 
@@ -324,15 +365,17 @@ int api_profile(const cJSON *root, Profile *profile)
     const cJSON *identity = cJSON_GetObjectItemCaseSensitive(root, "profile");
     if (!cJSON_IsObject(identity)) identity = root;
     const cJSON *login = cJSON_GetObjectItemCaseSensitive(identity, "login");
-    if (cJSON_IsString(login) && login->valuestring[0] &&
-        !strchr(login->valuestring, '@'))
+    if (cJSON_IsString(login) && login->valuestring[0])
         copy_utf8(profile->login, sizeof(profile->login), login->valuestring);
     int id = episode_count(identity, "id");
     if (!id) id = episode_count(identity, "@id");
+    if (!id) id = episode_count(cJSON_GetObjectItemCaseSensitive(root, "profileToken"), "profileId");
     if (id) profile->id = id;
     const cJSON *rating = cJSON_GetObjectItemCaseSensitive(root, "rating_score");
+    if (!rating) rating = cJSON_GetObjectItemCaseSensitive(identity, "rating_score");
     if (cJSON_IsNumber(rating) && rating->valuedouble == rating->valueint) profile->rating = rating->valueint;
     const cJSON *sponsor = cJSON_GetObjectItemCaseSensitive(root, "is_sponsor");
+    if (!sponsor) sponsor = cJSON_GetObjectItemCaseSensitive(identity, "is_sponsor");
     if (cJSON_IsBool(sponsor)) profile->sponsor = cJSON_IsTrue(sponsor);
     static const char *const keys[] = { "watching_count", "plan_count", "completed_count", "hold_on_count", "dropped_count" };
     for (size_t i = 0; i < 5; ++i) {
@@ -344,4 +387,49 @@ int api_profile(const cJSON *root, Profile *profile)
     if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, "watched_episode_count")))
         profile->watched = episode_count(identity, "watched_episode_count");
     return 0;
+}
+
+int api_release_details(const cJSON *root, int expected_id, ReleaseDetails *details)
+{
+    int code;
+    if (api_code(root, &code) || code != 0) return -1;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "release");
+    if (!cJSON_IsObject(item) || episode_count(item, "id") != expected_id) return -1;
+    memset(details, 0, sizeof(*details));
+    details->release.id = expected_id;
+    release_fields(item, &details->release);
+    read_text(item, "description", details->description, sizeof(details->description));
+    read_text(item, "genres", details->genres, sizeof(details->genres));
+    read_text(item, "studio", details->studio, sizeof(details->studio));
+    details->votes = episode_count(item, "vote_count");
+    details->comments = episode_count(item, "comment_count");
+    if (!details->comments) details->comments = episode_count(item, "comments_count");
+    details->list_status = episode_count(item, "profile_list_status");
+    const cJSON *grade = cJSON_GetObjectItemCaseSensitive(item, "grade");
+    if (cJSON_IsNumber(grade) && grade->valuedouble > 0 && grade->valuedouble <= 10)
+        details->rating = grade->valuedouble;
+    const cJSON *images = cJSON_GetObjectItemCaseSensitive(item, "screenshot_images");
+    if (!cJSON_IsArray(images) || !images->child) images = cJSON_GetObjectItemCaseSensitive(item, "screenshots");
+    const cJSON *image;
+    if (cJSON_IsArray(images)) cJSON_ArrayForEach(image, images) {
+        if (details->screenshot_count == MAX_SCREENSHOTS) break;
+        if (cJSON_IsString(image) && strlen(image->valuestring) < IMAGE_URL_CAPACITY &&
+            strncmp(image->valuestring, "https://", 8) == 0)
+            strcpy(details->screenshots[details->screenshot_count++], image->valuestring);
+    }
+    return 0;
+}
+
+int api_release_comment(const cJSON *root, size_t index, ReleaseComment *comment)
+{
+    int code;
+    if (api_code(root, &code) || code != 0 || index > INT_MAX) return -1;
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "content");
+    if (!cJSON_IsArray(items)) return -1;
+    const cJSON *item = cJSON_GetArrayItem(items, (int)index);
+    if (!cJSON_IsObject(item)) return 0;
+    read_text(cJSON_GetObjectItemCaseSensitive(item, "profile"), "login", comment->author, sizeof(comment->author));
+    read_text(item, "message", comment->message, sizeof(comment->message));
+    comment->spoiler = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "is_spoiler"));
+    return 1;
 }

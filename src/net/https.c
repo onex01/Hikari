@@ -83,13 +83,16 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
     return rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ? 0 : rc;
 }
 
-static int request_api(const char *path, const char *form, int search, HttpResponse *response,
-                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
+enum { FORM, JSON, SEARCH_JSON, IMAGE };
+
+static int request_https(const char *host, const char *path, const char *form, int kind,
+                         HttpResponse *response, char *body, size_t capacity,
+                         char *diagnostic, size_t diagnostic_size)
 {
     *response = (HttpResponse){0};
 
     struct in_addr address;
-    int rc = psp_net_resolve(API_HOST, &address);
+    int rc = psp_net_resolve(host, &address);
     if (rc < 0) {
         snprintf(diagnostic, diagnostic_size, "API DNS failed: 0x%08X", (unsigned int)rc);
         return rc;
@@ -130,13 +133,13 @@ static int request_api(const char *path, const char *form, int search, HttpRespo
     mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &drbg);
     rc = mbedtls_ssl_setup(&connection.ssl, &config);
     if (rc == 0)
-        rc = mbedtls_ssl_set_hostname(&connection.ssl, API_HOST);
+        rc = mbedtls_ssl_set_hostname(&connection.ssl, host);
     if (rc != 0)
         goto tls_error;
     mbedtls_ssl_set_bio(&connection.ssl, &connection, send_data, receive_data, NULL);
 
     phase = "TLS handshake";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + TLS_TIMEOUT_US;
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : TLS_TIMEOUT_US);
     do {
         rc = mbedtls_ssl_handshake(&connection.ssl);
     } while (retry_io(&connection, &rc));
@@ -156,19 +159,19 @@ static int request_api(const char *path, const char *form, int search, HttpRespo
     if (form != NULL)
         snprintf(content_headers, sizeof(content_headers),
                   "Content-Type: %s\r\nContent-Length: %zu\r\n%s",
-                  search ? "application/json" : "application/x-www-form-urlencoded", form_length,
-                  search ? "API-Version: v2\r\n" : "");
+                  kind == FORM ? "application/x-www-form-urlencoded" : "application/json", form_length,
+                  kind == SEARCH_JSON ? "API-Version: v2\r\n" : "");
     int request_length = snprintf(request, sizeof(request),
-        "%s %s HTTP/1.1\r\nHost: " API_HOST "\r\nAccept: application/json\r\n"
+         "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
         "Accept-Encoding: identity\r\nUser-Agent: Hikari/0.1 (PSP)\r\n"
         "Connection: close\r\n%s\r\n%s", form != NULL ? "POST" : "GET", path,
-        content_headers, form != NULL ? form : "");
+         host, kind == IMAGE ? "image/jpeg" : "application/json", content_headers, form != NULL ? form : "");
     if (request_length < 0 || (size_t)request_length >= sizeof(request)) {
         snprintf(diagnostic, diagnostic_size, "HTTPS request exceeds size limit");
         rc = -E2BIG;
         goto done;
     }
-    connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : HTTP_TIMEOUT_US);
     size_t offset = 0;
     while (offset < (size_t)request_length) {
         do {
@@ -181,7 +184,7 @@ static int request_api(const char *path, const char *form, int search, HttpRespo
     }
 
     phase = "HTTPS response read";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : HTTP_TIMEOUT_US);
     const char *message = http_read_response(read_https, &connection, response, body, capacity, &rc);
     if (rc < 0)
         goto tls_error;
@@ -213,11 +216,36 @@ done:
 int https_api_request(const char *path, const char *form, HttpResponse *response,
                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
 {
-    return request_api(path, form, 0, response, body, capacity, diagnostic, diagnostic_size);
+    return request_https(API_HOST, path, form, FORM, response, body, capacity, diagnostic, diagnostic_size);
 }
 
 int https_api_search(const char *path, const char *json, HttpResponse *response,
                      char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
 {
-    return request_api(path, json, 1, response, body, capacity, diagnostic, diagnostic_size);
+    return request_https(API_HOST, path, json, SEARCH_JSON, response, body, capacity, diagnostic, diagnostic_size);
+}
+
+int https_api_post(const char *path, const char *json, HttpResponse *response,
+                   char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
+{
+    return request_https(API_HOST, path, json, JSON, response, body, capacity, diagnostic, diagnostic_size);
+}
+
+int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,
+                        char *diagnostic, size_t diagnostic_size)
+{
+    static const char *const hosts[] = { "s.anixmirai.com", "s3.anixmirai.com" };
+    *response = (HttpResponse){0};
+    if (strncmp(url, "https://", 8) == 0) {
+        const char *authority = url + 8;
+        for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+            size_t length = strlen(hosts[i]);
+            if (strncmp(authority, hosts[i], length) != 0 || authority[length] != '/') continue;
+            const char *path = authority + length;
+            if (strlen(path) > 1024 || strcspn(path, "\r\n\t #\\") != strlen(path)) break;
+            return request_https(hosts[i], path, NULL, IMAGE, response, body, capacity, diagnostic, diagnostic_size);
+        }
+    }
+    snprintf(diagnostic, diagnostic_size, "Unsupported image host or URL");
+    return -EINVAL;
 }

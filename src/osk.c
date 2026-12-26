@@ -3,7 +3,6 @@
 #include "osk.h"
 #include "api.h"
 #include "log.h"
-#include <pspdebug.h>
 #include <pspdisplay.h>
 #include <pspgu.h>
 #include <psputility.h>
@@ -35,7 +34,17 @@ int osk_input(const char *title, char *output, size_t capacity)
     SceUtilityOskData data = {0};
     SceUtilityOskParams params = {0};
     output[0] = 0;
-    for (size_t i = 0; i < 63 && title[i]; ++i) desc[i] = (unsigned char)title[i];
+    const unsigned char *label = (const unsigned char *)title;
+    for (size_t i = 0; i < 63 && *label; ++i) {
+        unsigned int cp = utf8_next(&label);
+        if (cp <= 0xffff) desc[i] = (unsigned short)cp;
+        else {
+            if (i == 62) break;
+            cp -= 0x10000;
+            desc[i++] = (unsigned short)(0xd800 | (cp >> 10));
+            desc[i] = (unsigned short)(0xdc00 | (cp & 0x3ff));
+        }
+    }
     data.language = PSP_UTILITY_OSK_LANGUAGE_DEFAULT;
     data.lines = 1;
     data.unk_24 = 1;
@@ -94,7 +103,6 @@ int osk_input(const char *title, char *output, size_t capacity)
         sceGuSwapBuffers();
     }
     sceGuTerm();
-    pspDebugScreenInit();
     if (rc < 0) goto done;
     rc = data.result == PSP_UTILITY_OSK_RESULT_CANCELLED ? 1 : -1;
     if (data.result != PSP_UTILITY_OSK_RESULT_CHANGED) goto done;

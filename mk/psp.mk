@@ -1,7 +1,7 @@
 TARGET := hikari_net_test
 SOURCE_ROOT := ../../src
 CERTIFICATE := ../../assets/certs/isrg-root-x1.pem
-OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o catalog_ui.o ui_font.o ui_font_data.o
+OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o catalog_ui.o ui_font.o ui_font_data.o artwork.o settings.o
 
 vpath %.c $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 vpath %.S $(SOURCE_ROOT) $(SOURCE_ROOT)/net
@@ -14,7 +14,7 @@ ASFLAGS := -DHIKARI_API_CA_PEM='"$(CERTIFICATE)"'
 # mbedTLS 2.28 calls time() to check X.509 validity. Supply Hikari's UTC clock.
 LDFLAGS := -Wl,--wrap=time,-u,sceUtilityGetSystemParamInt
 LIBS := -lcjson -lmbedtls -lmbedx509 -lmbedcrypto -lpspnet_inet -lpspnet_resolver \
-        -lpspwlan -lpsputility -lpsprtc -lpspgu -lfreetype -lpng -lz -lbz2
+        -lpspwlan -lpsputility -lpsprtc -lpspgu -lfreetype -lpng -lz -lbz2 -lturbojpeg
 
 EXTRA_TARGETS := EBOOT.PBP
 PSP_EBOOT_TITLE := Hikari
@@ -35,6 +35,6 @@ include $(PSPSDK)/lib/build.mak
 
 $(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk
 api_ca.o: $(CERTIFICATE)
-ui_font_data.o: ../../assets/fonts/DejaVuSans.ttf
+ui_font_data.o: ../../assets/fonts/DejaVuSans.ttf ../../assets/fonts/Symbola-ui.ttf ../../assets/fonts/Droid-ui.ttf
 $(PSP_EBOOT): $(PSP_EBOOT_ICON)
 -include $(OBJS:.o=.d)

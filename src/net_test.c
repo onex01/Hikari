@@ -9,8 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pspctrl.h>
-#include <pspdebug.h>
 #include <pspkernel.h>
 #include <psputility_netparam.h>
 
@@ -19,7 +17,9 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
-#define HIKARI_VERSION "dev.2"
+#define HIKARI_VERSION "dev.3"
+static Settings settings;
+static int active_profile_id;
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -30,7 +30,6 @@ static void report(const char *format, ...)
     va_start(args, format);
     vsnprintf(message, sizeof(message), format, args);
     va_end(args);
-    pspDebugScreenPrintf("%s\n", message);
     hikari_log("%s", message);
 }
 
@@ -61,7 +60,9 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
     if (!body) { message("%s: out of memory", stage); return NULL; }
     HttpResponse response;
     char diagnostic[160];
-    int rc = search ? https_api_search(path, form, &response, body, HTTP_BODY_LIMIT,
+    int rc = search == 2 ? https_api_post(path, form, &response, body, HTTP_BODY_LIMIT,
+                                        diagnostic, sizeof(diagnostic)) :
+                      search ? https_api_search(path, form, &response, body, HTTP_BODY_LIMIT,
                                        diagnostic, sizeof(diagnostic)) :
                       https_api_request(path, form, &response, body, HTTP_BODY_LIMIT,
                                         diagnostic, sizeof(diagnostic));
@@ -103,31 +104,38 @@ static int check_token(const char *token, Profile *profile)
     return parsed == 0 && code == 0 ? 0 : -1;
 }
 
-static int wait_login_choice(void)
+static int fetch_profile(const char *token, int id, Profile *profile)
 {
-    report("Press X to sign in with OSK; Circle to cancel.");
-    hikari_log_sync();
-    SceCtrlData pad;
-    do { sceCtrlReadBufferPositive(&pad, 1); } while (pad.Buttons & (PSP_CTRL_CROSS | PSP_CTRL_CIRCLE));
-    do { sceCtrlReadBufferPositive(&pad, 1); } while (!(pad.Buttons & (PSP_CTRL_CROSS | PSP_CTRL_CIRCLE)));
-    if (pad.Buttons & PSP_CTRL_CIRCLE) return -1;
-    do { sceCtrlReadBufferPositive(&pad, 1); } while (pad.Buttons & PSP_CTRL_CROSS);
-    return 0;
+    char route[64];
+    snprintf(route, sizeof(route), "/profile/%d", id);
+    cJSON *root = authenticated_request("Profile", route, token, NULL, 1, 0);
+    const cJSON *self = cJSON_GetObjectItemCaseSensitive(root, "is_my_profile");
+    int own_profile = cJSON_IsTrue(self);
+    Profile candidate = *profile;
+    candidate.id = 0;
+    int rc = api_profile(root, &candidate);
+    cJSON_Delete(root);
+    if (rc == 0 && candidate.id == id && own_profile) {
+        *profile = candidate;
+        active_profile_id = id;
+        return 0;
+    }
+    return -1;
 }
 
 static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
 {
+    Profile candidate = *profile;
     char login[513] = {0}, password[513] = {0};
     char encoded_login[1537] = {0}, encoded_password[1537] = {0}, form[3100] = {0};
     int rc = -1;
-    if (wait_login_choice()) return -1;
     report("OSK password input may be visible. Keep screen private.");
-    int input = osk_input("Anixart email", login, sizeof(login));
+    int input = osk_input(ui_string(&settings, "Почта Anixart", "Anixart email"), login, sizeof(login));
     if (input == 0 && strchr(login, '@') == NULL) {
         report("Enter your Anixart email address.");
         goto done;
     }
-    if (input == 0) input = osk_input("Anixart password", password, sizeof(password));
+    if (input == 0) input = osk_input(ui_string(&settings, "Пароль Anixart", "Anixart password"), password, sizeof(password));
     if (input != 0) {
         report(input == 1 ? "Sign-in cancelled." : "OSK failed or input is empty.");
         goto done;
@@ -135,11 +143,12 @@ static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
     if (url_encode(login, encoded_login, sizeof(encoded_login)) ||
         url_encode(password, encoded_password, sizeof(encoded_password))) goto done;
     snprintf(form, sizeof(form), "login=%s&password=%s", encoded_login, encoded_password);
+    startup_screen(&settings, "Проверяем вход", "Verifying sign-in", 0);
     cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, 0);
     int code;
     if (api_code(root, &code) == 0) report("Sign in: API code %d", code);
     rc = api_login_token(root, token);
-    if (rc == 0) api_profile(root, profile);
+    if (rc == 0) api_profile(root, &candidate);
     cJSON_Delete(root);
 done:
     secret_clear(login, sizeof(login));
@@ -147,7 +156,8 @@ done:
     secret_clear(encoded_login, sizeof(encoded_login));
     secret_clear(encoded_password, sizeof(encoded_password));
     secret_clear(form, sizeof(form));
-    if (rc == 0) rc = check_token(token, profile);
+    if (rc == 0) rc = check_token(token, &candidate);
+    if (rc == 0) *profile = candidate;
     if (rc) report("Sign-in not completed. No authenticated session.");
     return rc;
 }
@@ -161,18 +171,34 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
     int file = token_file_read(executable, token);
     report("%s", file_messages[file]);
     int authenticated = file == TOKEN_FILE_OK && check_token(token, profile) == 0;
+    if (authenticated && profile->id <= 0) profile->id = profile_id_load(executable, token);
     if (!authenticated) {
         if (file == TOKEN_FILE_OK) report("Token rejected or verification unavailable.");
         secret_clear(token, TOKEN_CAPACITY);
-        authenticated = sign_in(token, profile) == 0;
+        const char *ru = "Войти в Anixart", *en = "Sign in to Anixart";
+        while (!authenticated && startup_screen(&settings, ru, en, 1) == 0) {
+            secret_clear(token, TOKEN_CAPACITY);
+            authenticated = sign_in(token, profile) == 0;
+            ru = "Вход не подтверждён";
+            en = "Sign-in wasn't completed";
+        }
         if (authenticated) {
             int saved = token_file_save(executable, token);
-            if (saved == 0) report("Session token saved.");
+            if (saved == 0) {
+                profile_id_save(executable, token, profile->id);
+                report("Session token saved.");
+            }
             else report("Could not save session token: %d (current session active)", saved);
         }
     }
     if (!authenticated) return -1;
+    active_profile_id = profile->id;
     report("Login verified.");
+    startup_screen(&settings, "Загружаем обзор", "Loading discovery", 0);
+    if (profile->id > 0) {
+        fetch_profile(token, profile->id, profile);
+        profile_id_save(executable, token, profile->id);
+    }
     cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, 0);
     int code;
     if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
@@ -195,6 +221,8 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
 {
     char route[96];
     char *body = NULL;
+    const char *post = NULL;
+    int mode = 0;
     if (list == SEARCH) {
         cJSON *data = cJSON_CreateObject();
         if (data && cJSON_AddStringToObject(data, "query", query) &&
@@ -202,25 +230,88 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
             body = cJSON_PrintUnformatted(data);
         cJSON_Delete(data);
         if (!body) return -1;
+        post = body;
+        mode = 1;
         snprintf(route, sizeof(route), "/search/releases/%d", page);
+    } else if (list == MORE_RECOMMENDED) {
+        snprintf(route, sizeof(route), "/discover/recommendations/%d?previous_page=%d", page, page - 1);
+        post = "";
+    } else if (list == MORE_WATCHING) {
+        snprintf(route, sizeof(route), "/discover/watching/%d", page);
+        post = "";
+    } else if (list == MORE_RELEASES) {
+        snprintf(route, sizeof(route), "/filter/%d", page);
+        post = "{\"sort\":3}";
+        mode = 2;
     } else if (list == FAVORITES) {
         snprintf(route, sizeof(route), "/favorite/all/%d?sort=1&filter_announce=0", page);
     } else if (list == HISTORY) {
         snprintf(route, sizeof(route), "/history/%d", page);
+    } else if (active_profile_id > 0) {
+        snprintf(route, sizeof(route), "/profile/list/all/%d/%d/%d?sort=1&filter_announce=0",
+                 active_profile_id, list + 1, page);
     } else {
         snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0", list + 1, page);
     }
     const char *stage = list == SEARCH ? "Search" : list == FAVORITES ? "Favorites" :
-                        list == HISTORY ? "History" : "Bookmarks";
+                        list == HISTORY ? "History" : list >= MORE_RECOMMENDED ? "Discovery page" : "Bookmarks";
     hikari_log("%s: list %d, page %d", stage, list, page);
-    cJSON *root = authenticated_request(stage, route, token, body, 1, list == SEARCH);
+    cJSON *root = authenticated_request(stage, route, token, post, 1, mode);
     cJSON_free(body);
     int code;
     if (api_code(root, &code) == 0) hikari_log("%s: API code %d", stage, code);
     int rc = api_catalog_page(root, catalog, page, has_next, total);
+    /* /filter reports the size of this page as total_count, even on later pages. */
+    if (rc == 0 && list == MORE_RELEASES) *has_next = catalog->count >= 25;
     cJSON_Delete(root);
+    if (list < FAVORITES && active_profile_id > 0 && rc != 0) {
+        snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0", list + 1, page);
+        root = authenticated_request("Own bookmarks", route, token, NULL, 1, 0);
+        rc = api_catalog_page(root, catalog, page, has_next, total);
+        cJSON_Delete(root);
+    }
     if (rc == 0) hikari_log("%s: %u releases, next=%d", stage, (unsigned int)catalog->count, *has_next);
     hikari_log_sync();
+    return rc;
+}
+
+static int load_details(const char *token, int id, ReleaseDetails *details)
+{
+    char route[96];
+    snprintf(route, sizeof(route), "/release/%d", id);
+    cJSON *root = authenticated_request("Release", route, token, NULL, 1, 0);
+    int rc = api_release_details(root, id, details);
+    cJSON_Delete(root);
+    return rc;
+}
+
+static int load_comments(const char *token, int id, int page, ReleaseComment *comments, size_t capacity)
+{
+    char route[96];
+    snprintf(route, sizeof(route), "/release/comment/all/%d/%d", id, page);
+    cJSON *root = authenticated_request("Comments", route, token, NULL, 1, 0);
+    int result = 0;
+    while ((size_t)result < capacity) {
+        int rc = api_release_comment(root, (size_t)result, &comments[result]);
+        if (rc < 0) { result = -1; break; }
+        if (rc == 0) break;
+        ++result;
+    }
+    cJSON_Delete(root);
+    return result;
+}
+
+static int change_bookmark(const char *token, int id, int old_status, int new_status)
+{
+    if (new_status == old_status && new_status >= 0) return 0;
+    if (new_status < 0 || new_status > 5 || (new_status == 0 && (old_status < 1 || old_status > 5))) return -1;
+    char route[96];
+    snprintf(route, sizeof(route), "/profile/list/%s/%d/%d", new_status ? "add" : "delete",
+             new_status ? new_status : old_status, id);
+    cJSON *root = authenticated_request("Update bookmark", route, token, NULL, 1, 0);
+    int code;
+    int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
+    cJSON_Delete(root);
     return rc;
 }
 
@@ -267,9 +358,10 @@ static int run_session(const char *executable, Catalog *catalog, char token[TOKE
 
 int main(int argc, char *argv[])
 {
-    pspDebugScreenInit();
+    const char *executable = argc > 0 ? argv[0] : NULL;
+    settings_load(&settings, executable);
     api_json_init();
-    int log_status = hikari_log_open(argc > 0 ? argv[0] : NULL);
+    int log_status = hikari_log_open(executable);
     SceUID thread = sceKernelCreateThread("Hikari Exit", exit_thread, 0x11, 0x1000, 0, NULL);
     if (thread >= 0)
         sceKernelStartThread(thread, 0, NULL);
@@ -283,6 +375,7 @@ int main(int argc, char *argv[])
     char token[TOKEN_CAPACITY] = {0};
     Profile profile = { .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
     int ui_status = -1;
+    startup_screen(&settings, "Подключаемся к Wi-Fi", "Connecting to Wi-Fi", 0);
     const char *stage;
     int selected_profile;
     int rc = psp_net_start(HIKARI_WIFI_PROFILE, &selected_profile, &stage);
@@ -294,8 +387,9 @@ int main(int argc, char *argv[])
             report("Create a profile in Network Settings / Infrastructure.");
     } else {
         report("Wi-Fi connected (GOT_IP)");
-        if (run_session(argc > 0 ? argv[0] : NULL, &catalog, token, &profile) == 0) {
-            ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, load_page);
+        if (run_session(executable, &catalog, token, &profile) == 0) {
+            const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile };
+            ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
             if (ui_status < 0) report("Could not initialize the UI font.");
         }
         psp_net_stop();
@@ -304,17 +398,8 @@ int main(int argc, char *argv[])
     secret_clear(token, sizeof(token));
     hikari_log("Network session finished");
     if (log_status == 0) log_status = hikari_log_close();
-    if (ui_status == 0 && log_status < 0) {
-        pspDebugScreenInit();
-        ui_status = -1;
-    }
     if (ui_status != 0) {
-        if (log_status < 0)
-            pspDebugScreenPrintf("\nLog I/O error: 0x%08X\n", (unsigned int)log_status);
-        pspDebugScreenPrintf("\nPress Circle to exit.\n");
-        SceCtrlData pad;
-        do { sceCtrlReadBufferPositive(&pad, 1); } while (pad.Buttons & PSP_CTRL_CIRCLE);
-        do { sceCtrlReadBufferPositive(&pad, 1); } while (!(pad.Buttons & PSP_CTRL_CIRCLE));
+        startup_screen(&settings, "Не удалось открыть сеанс", "Could not open the session", 2);
     }
     sceKernelExitGame();
     return 0;

@@ -1,4 +1,5 @@
 #include "catalog_ui.h"
+#include "artwork.h"
 #include "osk.h"
 #include "ui_font.h"
 
@@ -6,28 +7,43 @@
 #include <pspdisplay.h>
 #include <pspgu.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 enum { WIDTH = 480, HEIGHT = 272, STRIDE = 512, FRAME_BYTES = STRIDE * HEIGHT * 4, ROWS = 6 };
-enum { DISCOVER, LIBRARY, FIND, ACCOUNT, TABS };
+enum { DISCOVER, LIBRARY, FIND, ACCOUNT, OPTIONS, TABS };
 enum { IDLE, LOADING, LOADED, FAILED };
 static const unsigned int background = 0xff21191c, panel = 0xff33282c,
     highlight = 0xff4c343d, accent = 0xff5858f8, white = 0xfffaf3f5, muted = 0xffc6b8bf;
-static const char *const tabs[] = { "Обзор", "Мои списки", "Поиск", "Профиль" };
+static const char *const tabs[] = { "Обзор", "Мои списки", "Поиск", "Профиль", "Настройки" };
+static const char *const tabs_en[] = { "Discover", "My lists", "Search", "Profile", "Settings" };
 static const char *const shelves[] = { "Все подборки", "Рекомендации", "Сейчас смотрят", "Обсуждают" };
+static const char *const shelves_en[] = { "Highlights", "Recommendations", "Popular now", "Discussed" };
 static const char *const lists[] = { "Смотрю", "В планах", "Просмотрено", "Отложено", "Брошено", "Избранное", "История" };
+static const char *const lists_en[] = { "Watching", "Planning", "Completed", "On hold", "Dropped", "Favorites", "History" };
 static const unsigned int sections[] = { 0, DISCOVER_RECOMMENDED, DISCOVER_WATCHING, DISCOVER_DISCUSSING };
 static unsigned int __attribute__((aligned(16))) display_list[4096];
-static Catalog library, search_results;
+static Catalog library, search_results, more_results;
+enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK };
 
 typedef struct { unsigned int color; short x, y, z, padding; } Vertex;
 typedef struct { int status, page, next, total; size_t selected; } Page;
 typedef struct {
-    int tab, shelf, list, details, offset, displayed, log_status;
+    int tab, shelf, list, details, offset, displayed, log_status, option, notice;
+    int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
+    size_t screenshot, comment;
+    const char *description, *description_next;
+    Settings *settings;
+    ReleaseDetails release;
+    ReleaseComment comments[25];
     size_t selected;
-    Page library, search;
+    Page library, search, more;
     char query[256];
 } View;
+
+#define TR(ru, en) ui_string(view->settings, (ru), (en))
 
 static void rectangle(short x, short y, short w, short h, unsigned int color)
 {
@@ -55,9 +71,67 @@ static void init_display(View *view)
     view->displayed = 0;
 }
 
-static const char *title(const Release *release)
+static const char *title(const View *view, const Release *release)
 {
-    return release->title_ru[0] ? release->title_ru : release->title;
+    if (release->title[0] && (!release->title_ru[0] || TR("", "1")[0])) return release->title;
+    return release->title_ru;
+}
+
+static void present(View *view)
+{
+    sceDisplayWaitVblankStart();
+    view->offset = (int)(uintptr_t)sceGuSwapBuffers();
+    if (!view->displayed) {
+        sceGuDisplay(GU_TRUE);
+        view->displayed = 1;
+    }
+    sceDisplayWaitVblankStart();
+}
+
+int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt)
+{
+    if (ui_font_init() != 0) return -1;
+    static View view;
+    init_display(&view);
+    sceGuStart(GU_DIRECT, display_list);
+    sceGuClearColor(background);
+    sceGuClear(GU_COLOR_BUFFER_BIT);
+    rectangle(26, 54, 428, 164, panel);
+    rectangle(26, 54, 4, 164, accent);
+    if (prompt) rectangle(47, 153, 385, 39, highlight);
+    sceGuFinish();
+    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    ui_font_target(view.offset);
+    ui_font_text(48, 72, 380, 1, accent, "Hikari");
+    ui_font_text(48, 113, 380, 1, white, ui_string(settings, ru, en));
+    if (prompt) {
+        ui_font_text(58, 160, 362, 0, white, prompt == 1 ?
+            ui_string(settings, "X  Почта и пароль", "X  Email and password") :
+            ui_string(settings, "START  Закрыть приложение", "START  Close application"));
+        if (prompt == 1) {
+            ui_font_text(48, 197, 380, 0, muted,
+                ui_string(settings, "Пароль может быть виден в клавиатуре PSP", "The PSP keyboard may display your password"));
+            ui_font_text(48, 228, 380, 0, muted, ui_string(settings, "START: отменить вход", "START: cancel sign-in"));
+        }
+    }
+    present(&view);
+    int result = 0;
+    if (prompt) {
+        unsigned int previous = 0xffffffffu;
+        for (;;) {
+            SceCtrlData pad;
+            if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
+            unsigned int pressed = pad.Buttons & ~previous;
+            previous = pad.Buttons;
+            if (pressed & PSP_CTRL_START) { result = -1; break; }
+            if (prompt == 1 && (pressed & PSP_CTRL_CROSS)) {
+                do { sceCtrlReadBufferPositive(&pad, 1); } while (pad.Buttons & PSP_CTRL_CROSS);
+                break;
+            }
+        }
+    }
+    sceGuTerm();
+    return result;
 }
 
 static size_t visible_releases(const Catalog *catalog, unsigned int mask, const Release **items)
@@ -68,27 +142,89 @@ static size_t visible_releases(const Catalog *catalog, unsigned int mask, const 
     return count;
 }
 
+static void render_details(View *view, const Release *summary)
+{
+    const ReleaseDetails *detail = &view->release;
+    const Release *release = detail->release.id && (detail->release.title[0] || detail->release.title_ru[0]) ?
+        &detail->release : summary;
+    char label[192];
+    if (view->detail_tab == INFO) {
+        artwork_draw(view->offset, 21, 99, 92, 130);
+        ui_font_text(124, 99, 328, 1, white, title(view, release));
+        if (view->detail_status == LOADING)
+            snprintf(label, sizeof(label), "%s", TR("Загрузка…", "Loading…"));
+        else if (detail->rating > 0)
+            snprintf(label, sizeof(label), "%s %.2f  (%d)", TR("Оценка", "Rating"), detail->rating, detail->votes);
+        else snprintf(label, sizeof(label), "%s", TR("Оценка не указана", "No rating available"));
+        ui_font_text(124, 128, 320, 0, accent, label);
+        snprintf(label, sizeof(label), "%s: %s   ID: %d", TR("Год", "Year"), release->year[0] ? release->year : "—", release->id);
+        ui_font_text(124, 149, 320, 0, muted, label);
+        snprintf(label, sizeof(label), "%s: %d / %d   %s: %d", TR("Серии", "Episodes"), release->episodes_released,
+                 release->episodes_total, TR("Комментарии", "Comments"), detail->comments);
+        ui_font_text(124, 168, 320, 0, muted, label);
+        ui_font_text(124, 187, 320, 0, muted, detail->studio);
+        ui_font_text(124, 208, 320, 0, muted, view->detail_status == FAILED ?
+            TR("Данные карточки недоступны", "Release details unavailable") : detail->genres);
+    } else if (view->detail_tab == DESCRIPTION) {
+        const char *value = view->description ? view->description : detail->description;
+        view->description_next = ui_font_wrap(25, 102, 430, 7, white,
+            *value ? value : TR("Нет описания", "No description"));
+        if (!*value) view->description_next = NULL;
+    } else if (view->detail_tab == COMMENTS) {
+        if (view->comment_count <= 0) {
+            ui_font_text(25, 113, 430, 1, white, view->comment_count == -2 ? TR("Загрузка…", "Loading…") :
+                view->comment_count < 0 ? TR("Комментарии недоступны", "Comments unavailable") :
+                TR("Нет комментариев на странице", "No comments on this page"));
+        } else {
+            const ReleaseComment *comment = &view->comments[view->comment];
+            snprintf(label, sizeof(label), "%s  %u/%d   %s %d", comment->author,
+                (unsigned int)view->comment + 1, view->comment_count, TR("Стр.", "Page"), view->comment_page + 1);
+            ui_font_text(25, 103, 430, 0, accent, label);
+            ui_font_wrap(25, 128, 430, 5, white,
+                comment->spoiler && view->settings->hide_spoilers && !view->reveal ?
+                TR("Спойлер. X: показать", "Spoiler. X: reveal") : comment->message);
+        }
+    } else if (view->detail_tab == GALLERY) {
+        if (!detail->screenshot_count) ui_font_text(25, 113, 430, 1, white, view->detail_status == FAILED ?
+            TR("Скриншоты недоступны", "Screenshots unavailable") : TR("Нет скриншотов", "No screenshots"));
+        else {
+            artwork_draw(view->offset, 80, 96, 320, 133);
+            snprintf(label, sizeof(label), "%u / %u", (unsigned int)view->screenshot + 1, (unsigned int)detail->screenshot_count);
+            ui_font_text(25, 104, 72, 0, white, label);
+        }
+    } else {
+        for (int i = 0; i <= 5; ++i) {
+            snprintf(label, sizeof(label), "%s %s", view->bookmark == i ? ">" : " ",
+                i ? TR(lists[i - 1], lists_en[i - 1]) : TR("Убрать из списка", "Remove from list"));
+            ui_font_text(26, 98 + i * 21, 265, 0, view->bookmark == i ? accent : white, label);
+        }
+        if (view->notice) ui_font_wrap(285, 110, 155, 4, accent, view->notice > 0 ?
+            TR("Список обновлён", "List updated") : TR("Не удалось сохранить", "Could not save"));
+    }
+}
+
 static void render(View *view, const Profile *profile, const char *version, const Release **items,
                    size_t count, size_t selected, const Page *page, const Catalog *source)
 {
     size_t start = selected / ROWS * ROWS;
     size_t end = start + ROWS < count ? start + ROWS : count;
-    int list_content = view->tab != ACCOUNT && !view->details && (!page || page->status == LOADED);
+    int list_content = view->tab < ACCOUNT && !view->details && (!page || page->status == LOADED);
     sceGuStart(GU_DIRECT, display_list);
     sceGuClearColor(background);
     sceGuClear(GU_COLOR_BUFFER_BIT);
     rectangle(0, 0, WIDTH, 57, panel);
     rectangle(0, 56, WIDTH, 1, accent);
-    rectangle(14 + view->tab * 116, 32, 106, 21, highlight);
+    rectangle(12 + view->tab * 93, 32, 90, 21, highlight);
     rectangle(0, 244, WIDTH, 28, panel);
     if (view->details || view->tab == ACCOUNT || !list_content || !count) {
         rectangle(14, 91, 452, 143, panel);
     } else {
         for (size_t i = start; i < end; ++i) {
             short y = (short)(88 + (i - start) * 25);
-            rectangle(14, y, 452, 22, i == selected ? highlight : panel);
+            rectangle(14, y, view->settings->artwork ? 331 : 452, 22, i == selected ? highlight : panel);
             if (i == selected) rectangle(14, y, 3, 22, accent);
         }
+        if (view->settings->artwork) rectangle(351, 88, 115, 146, panel);
     }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
@@ -96,110 +232,165 @@ static void render(View *view, const Profile *profile, const char *version, cons
     ui_font_text(14, 4, 120, 1, accent, "Hikari");
     ui_font_text(403, 9, 64, 0, muted, version);
     for (int i = 0; i < TABS; ++i)
-        ui_font_text(23 + i * 116, 34, 100, 0, i == view->tab ? white : muted, tabs[i]);
+        ui_font_text(17 + i * 93, 34, 86, 0, i == view->tab ? white : muted, TR(tabs[i], tabs_en[i]));
 
-    const char *heading = view->tab == DISCOVER ? shelves[view->shelf] :
-        view->tab == LIBRARY ? lists[view->list] : view->tab == FIND ? view->query : "Аккаунт Anixart";
-    ui_font_text(14, 62, 330, 1, white, view->details ? "О тайтле" : heading);
+    const char *heading = view->tab == DISCOVER ? TR(shelves[view->shelf], shelves_en[view->shelf]) :
+        view->tab == LIBRARY ? TR(lists[view->list], lists_en[view->list]) : view->tab == FIND ? view->query :
+        view->tab == ACCOUNT ? TR("Аккаунт Anixart", "Anixart account") : TR("Настройки", "Preferences");
+    static const char *const detail_ru[] = { "О тайтле", "Описание", "Комментарии", "Скриншоты", "Добавить в список" };
+    static const char *const detail_en[] = { "About", "Description", "Comments", "Screenshots", "Add to list" };
+    ui_font_text(14, 62, 330, 1, white, view->details ? TR(detail_ru[view->detail_tab], detail_en[view->detail_tab]) : heading);
     char label[128];
-    const char *footer = "L/R: раздел  Влево/вправо: подборка  X: открыть  O: выход";
+    const char *footer = TR("L/R: раздел  Влево/вправо: подборка  X: открыть", "L/R: tab  Left/right: shelf  X: open");
     if (view->details) {
-        const Release *release = items[selected];
-        ui_font_text(26, 102, 421, 1, white, title(release));
-        snprintf(label, sizeof(label), "Год: %s     ID: %d", release->year[0] ? release->year : "—", release->id);
-        ui_font_text(26, 147, 418, 0, muted, label);
-        if (release->episodes_total > 0)
-            snprintf(label, sizeof(label), "Серии: %d / %d", release->episodes_released, release->episodes_total);
-        else if (release->episodes_released > 0)
-            snprintf(label, sizeof(label), "Вышло серий: %d", release->episodes_released);
-        else snprintf(label, sizeof(label), "Число серий не указано");
-        ui_font_text(26, 169, 418, 0, muted, label);
-        footer = "O: вернуться к списку";
+        render_details(view, items[selected]);
+        footer = TR("Влево/вправо: раздел  Вверх/вниз: листать  O: назад", "Left/right: section  Up/down: browse  O: back");
+        if (view->detail_tab == BOOKMARK) footer = TR("Вверх/вниз: список  X: сохранить  O: назад", "Up/down: list  X: save  O: back");
+        if (view->detail_tab == INFO) footer = TR("Вправо: описание  △: в список  O: назад", "Right: description  △: add to list  O: back");
+        if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
+            TR("□/△: страницы комментариев", "□/△: comment pages"));
+    } else if (view->tab == OPTIONS) {
+        const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
+                               view->settings->language == LANGUAGE_RUSSIAN ? "Русский" : "English";
+        const char *yes = TR("Вкл.", "On"), *no = TR("Выкл.", "Off");
+        const char *values[] = { language, view->settings->artwork ? yes : no, view->settings->hide_spoilers ? yes : no, "" };
+        const char *const ru[] = { "Язык", "Изображения", "Скрывать спойлеры", "Закрыть Hikari" };
+        const char *const en[] = { "Language", "Images", "Hide spoilers", "Close Hikari" };
+        for (int i = 0; i < 4; ++i) {
+            ui_font_text(25, 102 + i * 27, 235, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
+            ui_font_text(290, 102 + i * 27, 140, 0, muted, values[i]);
+        }
+        if (view->notice) ui_font_text(25, 213, 430, 0, accent, TR("Настройки не записаны", "Could not save settings"));
+        footer = TR("L/R: раздел  Вверх/вниз: выбор  X: изменить или закрыть", "L/R: tab  Up/down: select  X: change or close");
     } else if (view->tab == ACCOUNT) {
-        ui_font_text(26, 100, 420, 1, white, profile->login[0] ? profile->login : "Мой профиль");
+        ui_font_text(26, 100, 420, 1, white, profile->login[0] ? profile->login : TR("Мой профиль", "My profile"));
         if (profile->id > 0) {
             snprintf(label, sizeof(label), "ID: %d", profile->id);
             ui_font_text(26, 130, 420, 0, muted, label);
         }
         if (profile->rating >= 0)
-            snprintf(label, sizeof(label), "Рейтинг: %d%s", profile->rating, profile->sponsor ? "   /   Спонсор" : "");
-        else snprintf(label, sizeof(label), "%s", profile->sponsor ? "Спонсор" : "Вход подтверждён");
+            snprintf(label, sizeof(label), "%s: %d%s", TR("Рейтинг", "Rating"), profile->rating, profile->sponsor ? TR("   /   Спонсор", "   /   Sponsor") : "");
+        else snprintf(label, sizeof(label), "%s", profile->sponsor ? TR("Спонсор", "Sponsor") : TR("Вход подтверждён", "Signed in"));
         ui_font_text(26, 149, 420, 0, muted, label);
         if (profile->watched >= 0) {
-            snprintf(label, sizeof(label), "Просмотрено серий: %d", profile->watched);
-            ui_font_text(26, 171, 420, 0, muted, label);
+            snprintf(label, sizeof(label), "%s: %d", TR("Просмотрено серий", "Episodes watched"), profile->watched);
+            ui_font_text(225, 149, 230, 0, muted, label);
         }
-        if (profile->counts[0] >= 0 && profile->counts[1] >= 0 && profile->favorites >= 0) {
-            snprintf(label, sizeof(label), "Смотрю: %d   В планах: %d   Избранное: %d",
-                     profile->counts[0], profile->counts[1], profile->favorites);
-            ui_font_text(26, 193, 420, 0, muted, label);
+        for (int i = 0; i <= FAVORITES; ++i) {
+            int total = i == FAVORITES ? profile->favorites : profile->counts[i];
+            char value[16] = "—";
+            if (total >= 0) snprintf(value, sizeof(value), "%d", total);
+            snprintf(label, sizeof(label), "%s: %s", TR(lists[i], lists_en[i]), value);
+            ui_font_text(26 + (i % 3) * 144, 174 + (i / 3) * 19, 144, 0, muted, label);
         }
-        ui_font_text(26, 214, 430, 0, accent, "X  Мои списки");
-        footer = "L/R: раздел  X: мои списки  O: выход";
+        ui_font_text(26, 214, 430, 0, accent, TR("X  Мои списки", "X  My lists"));
+        if (view->notice < 0) ui_font_text(174, 214, 280, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
+        else if (profile->id <= 0) ui_font_text(174, 214, 280, 0, muted, TR("SELECT: привязать ID профиля", "SELECT: link profile ID"));
+        footer = TR("L/R: раздел  X: мои списки  △: обновить статистику", "L/R: tab  X: my lists  △: refresh stats");
     } else if (page && page->status != LOADED) {
-        const char *message = page->status == LOADING ? "Загрузка…" : page->status == FAILED ?
-            "Не удалось загрузить данные" : "Нажмите X, чтобы найти тайтл";
+        const char *message = page->status == LOADING ? TR("Загрузка…", "Loading…") : page->status == FAILED ?
+            TR("Не удалось загрузить данные", "Could not load data") : TR("Нажмите X, чтобы найти тайтл", "Press X to search");
         ui_font_text(26, 111, 421, 1, white, message);
-        if (page->status == FAILED) ui_font_text(26, 148, 421, 0, muted, "X: повторить запрос");
+        if (page->status == FAILED) ui_font_text(26, 148, 421, 0, muted, TR("X: повторить запрос", "X: retry"));
     } else if (!count) {
-        const char *empty = view->tab == FIND ? "Ничего не найдено" :
-            source->unavailable ? "Обзор сейчас недоступен" : "Здесь пока пусто";
+        const char *empty = view->tab == FIND ? TR("Ничего не найдено", "No results") :
+            view->tab == LIBRARY ? TR("В этом списке нет тайтлов", "No titles in this list") :
+            source->unavailable ? TR("Обзор сейчас недоступен", "Discovery unavailable") : TR("Здесь пока пусто", "Nothing here yet");
         ui_font_text(26, 111, 421, 1, white, empty);
+        if (view->tab == DISCOVER && view->shelf == 1)
+            ui_font_text(26, 146, 421, 0, muted, TR("Anixart пока не прислал рекомендации", "Anixart hasn't sent recommendations yet"));
     } else {
         for (size_t i = start; i < end; ++i) {
             const Release *release = items[i];
             int y = (int)(90 + (i - start) * 25);
-            ui_font_text(25, y, 360, 0, i == selected ? white : muted, title(release));
-            ui_font_text(413, y, 46, 0, muted, release->year);
+            ui_font_text(25, y, view->settings->artwork ? 275 : 360, 0, i == selected ? white : muted, title(view, release));
+            ui_font_text(view->settings->artwork ? 304 : 413, y, 42, 0, muted, release->year);
         }
+        if (view->settings->artwork) artwork_draw(view->offset, 354, 91, 109, 140);
         if (page && (page->page || page->next))
-            snprintf(label, sizeof(label), "Стр. %d%s", page->page + 1, page->next ? " >" : "");
+            snprintf(label, sizeof(label), "%s %d%s", TR("Стр.", "Page"), page->page + 1, page->next ? " >" : "");
         else snprintf(label, sizeof(label), "%u-%u / %u%s", (unsigned int)(start + 1),
                       (unsigned int)end, (unsigned int)count, source->truncated ? "+" : "");
         ui_font_text(379, 67, 90, 0, muted, label);
     }
-    if (!view->details && view->tab == LIBRARY) footer = "L/R: раздел  Влево/вправо: список  X: открыть";
-    if (!view->details && view->tab == FIND) footer = "L/R: раздел  SELECT: новый запрос  X: открыть";
+    if (!view->details && view->tab == LIBRARY) footer = TR("L/R: раздел  Влево/вправо: список  X: открыть", "L/R: tab  Left/right: list  X: open");
+    if (!view->details && view->tab == FIND) footer = TR("L/R: раздел  SELECT: новый запрос  X: открыть", "L/R: tab  SELECT: new search  X: open");
     ui_font_text(14, 246, 452, 0, view->log_status < 0 ? accent : muted, footer);
     if (view->log_status < 0) {
         snprintf(label, sizeof(label), "Log I/O: 0x%08X", (unsigned int)view->log_status);
         ui_font_text(14, 258, 432, 0, accent, label);
-    } else if (!view->details && page && page->status == LOADED) {
-        ui_font_text(14, 258, 432, 0, muted, "□: предыдущая  △: следующая  O: выход");
+    } else if (!view->details && ((page && page->status == LOADED) || view->tab == DISCOVER)) {
+        ui_font_text(14, 258, 432, 0, muted, TR("□: предыдущая  △: ещё  START: настройки", "□: previous  △: more  START: settings"));
     }
-    sceDisplayWaitVblankStart();
-    view->offset = (int)(uintptr_t)sceGuSwapBuffers();
-    if (!view->displayed) {
-        sceGuDisplay(GU_TRUE);
-        view->displayed = 1;
-    }
-    sceDisplayWaitVblankStart();
+    present(view);
 }
 
-int catalog_ui_run(const Catalog *catalog, const Profile *profile, const char *version, int log_status,
-                   const char *token, LoadPage load_page)
+static void update_profile_counts(Profile *profile, const char *token, const CatalogActions *actions)
+{
+    if (profile->id > 0 && actions->profile(token, profile->id, profile) == 0) return;
+    for (int i = 0; i <= FAVORITES; ++i) {
+        int *count = i == FAVORITES ? &profile->favorites : &profile->counts[i];
+        int next, total;
+        if (actions->page(token, (enum LibraryList)i, 0, NULL, &more_results, &next, &total) == 0) {
+            if (total >= 0) *count = total;
+            else if (!next) *count = (int)more_results.count;
+        }
+    }
+}
+
+int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
+                   const char *token, Settings *settings, const CatalogActions *actions)
 {
     if (ui_font_init() != 0) return -1;
-    View view = { .log_status = log_status };
+    static View view;
+    view.log_status = log_status;
+    view.settings = settings;
     const Release *items[CATALOG_LIMIT];
     unsigned int previous = 0xffffffffu;
+    int stats_requested = 0, settings_from = DISCOVER;
+    char shown_image[IMAGE_URL_CAPACITY] = "";
     init_display(&view);
     for (;;) {
-        Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search : NULL;
-        Catalog *remote = view.tab == LIBRARY ? &library : &search_results;
+        Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
+                     view.tab == DISCOVER && view.more.status ? &view.more : NULL;
+        Catalog *remote = view.tab == LIBRARY ? &library : view.tab == FIND ? &search_results : &more_results;
         size_t *selected = page ? &page->selected : &view.selected;
         if (view.tab == LIBRARY && page->status == IDLE) page->status = LOADING;
         if (page && page->status == LOADING) {
             render(&view, profile, version, items, 0, 0, page, remote);
-            enum LibraryList list = view.tab == FIND ? SEARCH : (enum LibraryList)view.list;
-            page->status = load_page(token, list, page->page, view.query, remote, &page->next,
-                                     &page->total) == 0 ? LOADED : FAILED;
+            enum LibraryList list = view.tab == FIND ? SEARCH : view.tab == LIBRARY ? (enum LibraryList)view.list :
+                view.shelf == 1 ? MORE_RECOMMENDED : view.shelf == 2 ? MORE_WATCHING : MORE_RELEASES;
+            page->status = actions->page(token, list, page->page, view.query, remote, &page->next,
+                                         &page->total) == 0 ? LOADED : FAILED;
+            if (page->status == LOADED && view.tab == LIBRARY && page->total >= 0) {
+                if (view.list < FAVORITES) profile->counts[view.list] = page->total;
+                if (view.list == FAVORITES) profile->favorites = page->total;
+            }
         }
         const Catalog *source = page ? remote : catalog;
-        size_t count = view.tab == ACCOUNT || (page && page->status != LOADED) ? 0 :
+        size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
+        const char *image = "";
+        if (settings->artwork && count) {
+            if (view.details && view.detail_tab == GALLERY && view.release.screenshot_count)
+                image = view.release.screenshots[view.screenshot];
+            else if (!view.details || view.detail_tab == INFO)
+                image = view.details && view.release.release.image[0] ? view.release.release.image : items[*selected]->image;
+        }
+        if (strcmp(shown_image, image) != 0) {
+            snprintf(shown_image, sizeof(shown_image), "%s", image);
+            artwork_load(image);
+        }
         render(&view, profile, version, items, count, *selected, page, source);
+        if (view.tab == ACCOUNT && !stats_requested) {
+            stats_requested = 1;
+            if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0) {
+                view.more = (Page){0};
+                update_profile_counts(profile, token, actions);
+                render(&view, profile, version, items, count, *selected, page, source);
+            }
+        }
 
         unsigned int pressed = 0;
         while (!pressed) {
@@ -209,19 +400,113 @@ int catalog_ui_run(const Catalog *catalog, const Profile *profile, const char *v
             previous = pad.Buttons;
         }
         if (pressed & PSP_CTRL_CIRCLE) {
-            if (view.details) view.details = 0;
-            else break;
-        } else if (view.details) continue;
+            if (view.details && view.detail_tab != INFO) view.detail_tab = INFO;
+            else if (view.details) {
+                view.details = 0;
+                if (view.tab == LIBRARY && view.bookmark_changed) view.library = (Page){ .status = LOADING };
+            }
+            else if (view.tab == DISCOVER && view.more.status) view.more = (Page){0};
+            else if (view.tab == OPTIONS) { view.tab = settings_from; view.notice = 0; }
+        } else if (view.details) {
+            if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
+                view.detail_tab = (view.detail_tab + (pressed & PSP_CTRL_RIGHT ? 1 : 4)) % 5;
+                view.notice = 0;
+                if (view.detail_tab == COMMENTS && view.comment_count == -2) {
+                    render(&view, profile, version, items, count, *selected, page, source);
+                    view.comment_count = actions->comments(token, items[*selected]->id, view.comment_page,
+                        view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
+                }
+            } else if ((pressed & PSP_CTRL_TRIANGLE) && view.detail_tab == INFO) {
+                view.detail_tab = BOOKMARK;
+            } else if (view.detail_tab == BOOKMARK) {
+                if (pressed & PSP_CTRL_UP) view.bookmark = (view.bookmark + 5) % 6;
+                if (pressed & PSP_CTRL_DOWN) view.bookmark = (view.bookmark + 1) % 6;
+                if (pressed & PSP_CTRL_CROSS) {
+                    int old_status = view.detail_status == LOADED || view.bookmark_changed ? view.release.list_status :
+                        view.tab == LIBRARY && view.list < FAVORITES ? view.list + 1 : -1;
+                    view.notice = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark) == 0 ? 1 : -1;
+                    if (view.notice > 0) {
+                        view.release.list_status = view.bookmark;
+                        view.bookmark_changed = 1;
+                        stats_requested = 0;
+                        if (old_status > 0) profile->counts[old_status - 1] = -1;
+                        if (view.bookmark) profile->counts[view.bookmark - 1] = -1;
+                        if (view.tab != LIBRARY) view.library = (Page){0};
+                    }
+                }
+            } else if (view.detail_tab == DESCRIPTION) {
+                if ((pressed & PSP_CTRL_DOWN) && view.description_next && *view.description_next)
+                    view.description = view.description_next;
+                if (pressed & PSP_CTRL_UP) view.description = NULL;
+            } else if (view.detail_tab == GALLERY && view.release.screenshot_count) {
+                size_t shots = view.release.screenshot_count;
+                if (pressed & PSP_CTRL_DOWN) view.screenshot = (view.screenshot + 1) % shots;
+                if (pressed & PSP_CTRL_UP) view.screenshot = (view.screenshot + shots - 1) % shots;
+            } else if (view.detail_tab == COMMENTS) {
+                if ((pressed & PSP_CTRL_TRIANGLE && view.comment_count > 0 && view.comment_page < 9999) ||
+                    (pressed & PSP_CTRL_SQUARE && view.comment_page > 0) ||
+                    (pressed & PSP_CTRL_CROSS && view.comment_count < 0)) {
+                    if ((pressed & PSP_CTRL_TRIANGLE) && view.comment_count > 0 && view.comment_page < 9999)
+                        ++view.comment_page;
+                    else if ((pressed & PSP_CTRL_SQUARE) && view.comment_page > 0) --view.comment_page;
+                    view.comment_count = -2;
+                    render(&view, profile, version, items, count, *selected, page, source);
+                    view.comment_count = actions->comments(token, items[*selected]->id, view.comment_page,
+                        view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
+                    view.comment = 0;
+                    view.reveal = 0;
+                } else if (view.comment_count > 0) {
+                    if (pressed & PSP_CTRL_CROSS) view.reveal = 1;
+                    if (pressed & PSP_CTRL_UP) { view.comment = (view.comment + view.comment_count - 1) % view.comment_count; view.reveal = 0; }
+                    if (pressed & PSP_CTRL_DOWN) { view.comment = (view.comment + 1) % view.comment_count; view.reveal = 0; }
+                }
+            }
+        }
         else if (pressed & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
             int shift = pressed & PSP_CTRL_RTRIGGER ? 1 : TABS - 1;
+            if ((view.tab + shift) % TABS == OPTIONS) settings_from = view.tab;
             view.tab = (view.tab + shift) % TABS;
+            view.notice = 0;
+        } else if (pressed & PSP_CTRL_START) {
+            if (view.tab != OPTIONS) settings_from = view.tab;
+            view.tab = OPTIONS;
+            view.notice = 0;
+        } else if (view.tab == OPTIONS) {
+            if (pressed & PSP_CTRL_UP) view.option = (view.option + 3) % 4;
+            if (pressed & PSP_CTRL_DOWN) view.option = (view.option + 1) % 4;
+            if (pressed & PSP_CTRL_CROSS) {
+                if (view.option == 3) break;
+                if (view.option == 0) settings->language = (settings->language + 1) % 3;
+                if (view.option == 1) settings->artwork = !settings->artwork;
+                if (view.option == 2) settings->hide_spoilers = !settings->hide_spoilers;
+                view.notice = settings_save(settings) != 0;
+            }
         } else if (view.tab == ACCOUNT) {
             if (pressed & PSP_CTRL_CROSS) view.tab = LIBRARY;
+            if (pressed & PSP_CTRL_SELECT) {
+                char id_text[16];
+                sceGuTerm();
+                if (osk_input(ui_string(settings, "ID профиля Anixart", "Anixart profile ID"), id_text, sizeof(id_text)) == 0) {
+                    char *end;
+                    long id = strtol(id_text, &end, 10);
+                    if (end != id_text && !*end && id > 0 && id <= INT_MAX && actions->profile(token, (int)id, profile) == 0) {
+                        profile_id_save(settings->executable, token, profile->id);
+                        view.library = (Page){0};
+                        view.notice = 1;
+                    } else view.notice = -1;
+                }
+                init_display(&view);
+                previous = 0xffffffffu;
+            }
+            if (pressed & PSP_CTRL_TRIANGLE) {
+                view.more = (Page){0};
+                update_profile_counts(profile, token, actions);
+            }
         } else if (view.tab == FIND && ((pressed & PSP_CTRL_SELECT) ||
                    ((pressed & PSP_CTRL_CROSS) && page->status == IDLE))) {
             char query[sizeof(view.query)];
             sceGuTerm();
-            int result = osk_input("Search anime", query, sizeof(query));
+            int result = osk_input(ui_string(settings, "Поиск аниме", "Search anime"), query, sizeof(query));
             if (result == 0) {
                 snprintf(view.query, sizeof(view.query), "%s", query);
                 *page = (Page){ .status = LOADING };
@@ -232,20 +517,41 @@ int catalog_ui_run(const Catalog *catalog, const Profile *profile, const char *v
             int forward = !!(pressed & PSP_CTRL_RIGHT);
             if (view.tab == DISCOVER) {
                 view.shelf = (view.shelf + (forward ? 1 : 3)) % 4;
-                *selected = 0;
+                view.selected = 0;
+                view.more = (Page){0};
+                if (view.shelf == 1 && visible_releases(catalog, DISCOVER_RECOMMENDED, items) == 0)
+                    view.more.status = LOADING;
             } else if (view.tab == LIBRARY) {
                 view.list = (view.list + (forward ? 1 : 6)) % 7;
                 *page = (Page){ .status = LOADING };
             }
+        } else if (view.tab == DISCOVER && (pressed & PSP_CTRL_TRIANGLE) &&
+                   (!page || (view.shelf == 1 && page->status == LOADED && !count))) {
+            int first = view.shelf == 2 ? 1 : view.shelf == 1 && !page && count ? catalog->recommendations_page + 1 : 0;
+            view.more = (Page){ .status = LOADING, .page = first };
         } else if (page && page->status == LOADED && (pressed & (PSP_CTRL_SQUARE | PSP_CTRL_TRIANGLE))) {
             if ((pressed & PSP_CTRL_TRIANGLE) && page->next && page->page < 9999) ++page->page;
             else if ((pressed & PSP_CTRL_SQUARE) && page->page > 0) --page->page;
+            else if ((pressed & PSP_CTRL_SQUARE) && view.tab == DISCOVER) { view.more = (Page){0}; continue; }
             else continue;
             page->status = LOADING;
             *selected = 0;
         } else if ((pressed & PSP_CTRL_CROSS) && page && page->status == FAILED) page->status = LOADING;
         else if (count) {
-            if (pressed & PSP_CTRL_CROSS) view.details = 1;
+            if (pressed & PSP_CTRL_CROSS) {
+                view.details = 1;
+                view.detail_tab = INFO;
+                view.description = NULL;
+                view.screenshot = view.comment = 0;
+                view.comment_count = -2;
+                view.comment_page = view.reveal = view.notice = 0;
+                view.bookmark_changed = 0;
+                view.release = (ReleaseDetails){0};
+                view.detail_status = LOADING;
+                render(&view, profile, version, items, count, *selected, page, source);
+                view.detail_status = actions->details(token, items[*selected]->id, &view.release) == 0 ? LOADED : FAILED;
+                view.bookmark = view.release.list_status <= 5 ? view.release.list_status : 0;
+            }
             else if (pressed & PSP_CTRL_UP) *selected = (*selected + count - 1) % count;
             else if (pressed & PSP_CTRL_DOWN) *selected = (*selected + 1) % count;
         }

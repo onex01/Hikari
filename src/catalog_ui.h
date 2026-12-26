@@ -2,11 +2,21 @@
 #define HIKARI_CATALOG_UI_H
 
 #include "api.h"
+#include "settings.h"
 
-enum LibraryList { WATCHING, PLANNED, COMPLETED, ON_HOLD, DROPPED, FAVORITES, HISTORY, SEARCH };
-typedef int (*LoadPage)(const char *token, enum LibraryList list, int page, const char *query,
-                        Catalog *catalog, int *has_next, int *total);
-int catalog_ui_run(const Catalog *catalog, const Profile *profile, const char *version, int log_status,
-                   const char *token, LoadPage load_page);
+enum LibraryList { WATCHING, PLANNED, COMPLETED, ON_HOLD, DROPPED, FAVORITES, HISTORY, SEARCH,
+                   MORE_RECOMMENDED, MORE_WATCHING, MORE_RELEASES };
+typedef struct {
+    int (*page)(const char *token, enum LibraryList list, int page, const char *query,
+                Catalog *catalog, int *has_next, int *total);
+    int (*details)(const char *token, int id, ReleaseDetails *result);
+    int (*comments)(const char *token, int id, int page, ReleaseComment *result, size_t capacity);
+    int (*bookmark)(const char *token, int id, int old_status, int new_status);
+    int (*profile)(const char *token, int id, Profile *result);
+} CatalogActions;
+
+int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
+                   const char *token, Settings *settings, const CatalogActions *actions);
+int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt);
 
 #endif
