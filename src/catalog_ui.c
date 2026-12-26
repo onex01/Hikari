@@ -72,6 +72,96 @@ typedef struct {
 
 static CatalogFetch fetch = { .thread = -1 };
 
+enum { PAGE_CACHE_LIMIT = 2, DETAIL_CACHE_LIMIT = 8 };
+typedef struct {
+    uint64_t expires;
+    enum LibraryList list;
+    int number, next, total;
+    char query[256];
+    Catalog data;
+} CachedPage;
+typedef struct { uint64_t expires; ReleaseDetails data; } CachedDetails;
+static CachedPage page_cache[PAGE_CACHE_LIMIT];
+static CachedDetails detail_cache[DETAIL_CACHE_LIMIT];
+static unsigned int next_page_cache, next_detail_cache;
+
+static void clear_catalog_cache(void)
+{
+    secret_clear(page_cache, sizeof(page_cache));
+    secret_clear(detail_cache, sizeof(detail_cache));
+    next_page_cache = next_detail_cache = 0;
+}
+
+static void apply_page(View *view, Page *page, Profile *profile, Catalog *remote,
+                       const Catalog *data, int next, int total)
+{
+    *remote = *data;
+    page->status = LOADED;
+    page->next = next;
+    page->total = total;
+    if (view->tab == LIBRARY && total >= 0) {
+        if (view->list < FAVORITES) profile->counts[view->list] = total;
+        if (view->list == FAVORITES) profile->favorites = total;
+    }
+}
+
+static void apply_details(View *view, const ReleaseDetails *details)
+{
+    view->release = *details;
+    view->detail_status = LOADED;
+    view->bookmark = details->list_status <= 5 ? details->list_status : 0;
+}
+
+static int restore_cached_page(View *view, Page *page, Profile *profile, Catalog *remote, enum LibraryList list)
+{
+    uint64_t now = sceKernelGetSystemTimeWide();
+    const char *query = list == SEARCH ? view->query : "";
+    for (unsigned int i = 0; i < PAGE_CACHE_LIMIT; ++i) {
+        const CachedPage *entry = &page_cache[i];
+        if (entry->expires > now && entry->list == list && entry->number == page->page && !strcmp(entry->query, query)) {
+            apply_page(view, page, profile, remote, &entry->data, entry->next, entry->total);
+            hikari_log("Catalog cache: list %d, page %d (RAM)", list, page->page);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int restore_cached_details(View *view)
+{
+    uint64_t now = sceKernelGetSystemTimeWide();
+    for (unsigned int i = 0; i < DETAIL_CACHE_LIMIT; ++i) {
+        const CachedDetails *entry = &detail_cache[i];
+        if (entry->expires > now && entry->data.release.id == view->video.release) {
+            apply_details(view, &entry->data);
+            hikari_log("Catalog cache: release %d (RAM)", view->video.release);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void remember_fetch(void)
+{
+    uint64_t now = sceKernelGetSystemTimeWide();
+    if (fetch.kind == FETCH_PAGE) {
+        CachedPage *entry = &page_cache[next_page_cache++ % PAGE_CACHE_LIMIT];
+        entry->list = fetch.list;
+        entry->number = fetch.number;
+        entry->next = fetch.next;
+        entry->total = fetch.total;
+        strcpy(entry->query, fetch.list == SEARCH ? fetch.query : "");
+        entry->data = fetch.data.page;
+        /* Personal lists include frequently changing history; keep them briefly. */
+        entry->expires = now + (fetch.list < SEARCH ? 60000000ULL :
+                                fetch.list == SEARCH ? 600000000ULL : 300000000ULL);
+    } else if (fetch.kind == FETCH_DETAILS) {
+        CachedDetails *entry = &detail_cache[next_detail_cache++ % DETAIL_CACHE_LIMIT];
+        entry->data = fetch.data.details;
+        entry->expires = now + 3600000000ULL;
+    }
+}
+
 #define TR(ru, en) ui_string(view->settings, (ru), (en))
 
 static void rectangle(short x, short y, short w, short h, unsigned int color)
@@ -600,30 +690,27 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             if (!current) atomic_store(&fetch.cancelled, 1);
             if (atomic_load(&fetch.done)) {
                 if (!fetch_cancelled(&fetch)) {
+                    if (fetch.status == 0) remember_fetch();
                     if (fetch.kind == FETCH_PAGE) {
-                        page->status = fetch.status == 0 ? LOADED : FAILED;
-                        if (page->status == LOADED) *remote = fetch.data.page;
-                        page->next = fetch.next;
-                        page->total = fetch.total;
-                        if (page->status == LOADED && view.tab == LIBRARY && page->total >= 0) {
-                            if (view.list < FAVORITES) profile->counts[view.list] = page->total;
-                            if (view.list == FAVORITES) profile->favorites = page->total;
-                        }
+                        if (fetch.status == 0)
+                            apply_page(&view, page, profile, remote, &fetch.data.page, fetch.next, fetch.total);
+                        else page->status = FAILED;
                     } else if (fetch.kind == FETCH_DETAILS) {
-                        view.release = fetch.data.details;
-                        view.detail_status = fetch.status == 0 ? LOADED : FAILED;
-                        view.bookmark = view.release.list_status <= 5 ? view.release.list_status : 0;
+                        if (fetch.status == 0) apply_details(&view, &fetch.data.details);
+                        else view.detail_status = FAILED;
                     } else *profile = fetch.profile;
                 } else if (fetch.kind == FETCH_COUNTS) stats_requested = 0;
                 finish_fetch();
             }
         }
-        if (fetch.thread < 0 && !retry_wifi_at) {
+        if (fetch.thread < 0) {
             if (page && page->status == LOADING) {
-                if (start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
+                if (!restore_cached_page(&view, page, profile, remote, list) && !retry_wifi_at &&
+                    start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
             } else if (view.details && view.detail_status == LOADING) {
-                if (start_fetch(FETCH_DETAILS, &view, profile, list, 0, actions, token)) view.detail_status = FAILED;
-            } else if (view.tab == ACCOUNT && !stats_requested) {
+                if (!restore_cached_details(&view) && !retry_wifi_at &&
+                    start_fetch(FETCH_DETAILS, &view, profile, list, 0, actions, token)) view.detail_status = FAILED;
+            } else if (view.tab == ACCOUNT && !stats_requested && !retry_wifi_at) {
                 stats_requested = 1;
                 if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0)
                     start_fetch(FETCH_COUNTS, &view, profile, list, 0, actions, token);
@@ -850,7 +937,8 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     int old_status = view.detail_status == LOADED || view.bookmark_changed ? view.release.list_status :
                         view.tab == LIBRARY && view.list < FAVORITES ? view.list + 1 : -1;
                     view.notice = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark) == 0 ? 1 : -1;
-                    if (view.notice > 0) {
+                if (view.notice > 0) {
+                    clear_catalog_cache();
                         view.release.list_status = view.bookmark;
                         view.bookmark_changed = 1;
                         stats_requested = 0;
@@ -924,6 +1012,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     long id = strtol(id_text, &end, 10);
                     finish_fetch();
                     if (end != id_text && !*end && id > 0 && id <= INT_MAX && actions->profile(token, (int)id, profile) == 0) {
+                        clear_catalog_cache();
                         profile_id_save(settings->executable, token, profile->id);
                         view.library = (Page){0};
                         view.more = (Page){0};
@@ -997,6 +1086,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     }
     atomic_store(&fetch.cancelled, 1);
     finish_fetch();
+    clear_catalog_cache();
     sceGuTerm();
     if (result == UI_LOGOUT) {
         secret_clear(&view, sizeof(view));
