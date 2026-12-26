@@ -1,11 +1,19 @@
 #include "catalog_ui.h"
 #include "artwork.h"
+#include "diagnostics.h"
+#include "log.h"
 #include "osk.h"
 #include "ui_font.h"
 
 #include <pspctrl.h>
 #include <pspdisplay.h>
 #include <pspgu.h>
+#include <pspge.h>
+#include <pspkernel.h>
+#include <psppower.h>
+#include <psputility.h>
+#include <psputility_htmlviewer.h>
+#include <malloc.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
@@ -26,13 +34,16 @@ static const char *const lists_en[] = { "Watching", "Planning", "Completed", "On
 static const unsigned int sections[] = { 0, DISCOVER_RECOMMENDED, DISCOVER_WATCHING, DISCOVER_DISCUSSING };
 static unsigned int __attribute__((aligned(16))) display_list[4096];
 static Catalog library, search_results, more_results;
-enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK };
+enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK, VIDEO, DETAIL_TABS };
+enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_DEBUG, SET_EXIT, OPTIONS_COUNT };
 
 typedef struct { unsigned int color; short x, y, z, padding; } Vertex;
 typedef struct { int status, page, next, total; size_t selected; } Page;
 typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
+    int fullscreen, debug, video_status;
+    Playback video;
     size_t screenshot, comment;
     const char *description, *description_next;
     Settings *settings;
@@ -142,6 +153,78 @@ static size_t visible_releases(const Catalog *catalog, unsigned int mask, const 
     return count;
 }
 
+static void draw_image(View *view, int x, int y, int width, int height)
+{
+    int state = artwork_state();
+    if (state == ART_READY) artwork_draw(view->offset, x, y, width, height);
+    else if (state != ART_EMPTY) ui_font_text(x + 5, y + height / 2 - 7, width - 10, 0, muted,
+        state == ART_LOADING ? TR("Загрузка…", "Loading…") : TR("Нет изображения", "Unavailable"));
+}
+
+static void render_debug(View *view)
+{
+    HeapStats heap = diagnostics_heap(0);
+    ArtworkStats art = artwork_stats();
+    char line[150];
+    snprintf(line, sizeof(line), "Heap: %u / %u KiB   %s: %u KiB", (unsigned)(heap.used / 1024),
+             (unsigned)(heap.reserved / 1024), TR("пик выборки", "sampled peak"), (unsigned)(heap.peak / 1024));
+    ui_font_text(24, 97, 432, 0, white, line);
+    snprintf(line, sizeof(line), "%s: %u KiB   %s: %u KiB", TR("Память PSP свободна", "System RAM free"),
+             (unsigned)(sceKernelTotalFreeMemSize() / 1024), TR("макс. блок", "largest block"),
+             (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+    ui_font_text(24, 116, 432, 0, white, line);
+    snprintf(line, sizeof(line), "VRAM: %u / %u KiB   cJSON %s: %u KiB", FRAME_BYTES * 2 / 1024,
+             (unsigned)(sceGeEdramGetSize() / 1024), TR("пик", "peak"), (unsigned)(api_json_peak() / 1024));
+    ui_font_text(24, 135, 432, 0, white, line);
+    snprintf(line, sizeof(line), "%s: %u KiB   %s: %d MHz", TR("Буферы JPEG", "Decoded JPEG buffers"),
+             (unsigned)(art.image_bytes / 1024), "CPU", scePowerGetCpuClockFrequencyInt());
+    ui_font_text(24, 154, 432, 0, white, line);
+    snprintf(line, sizeof(line), "%s: %u   %s: %u   %s: %u", TR("Чтения кэша", "Disk hits"), art.hits,
+             TR("Запросы JPEG", "JPEG requests"), art.downloads, TR("Ошибки", "Failures"), art.failures);
+    ui_font_text(24, 173, 432, 0, white, line);
+    snprintf(line, sizeof(line), "%s: %u KiB   %s: %d%%", TR("JPEG получено", "JPEG received"),
+             (unsigned)(art.network_bytes / 1024), TR("Батарея", "Battery"), scePowerGetBatteryLifePercent());
+    ui_font_text(24, 192, 432, 0, white, line);
+    if (view->notice) ui_font_text(24, 213, 432, 0, accent, TR("Снимок записан в hikari.log", "Snapshot written to hikari.log"));
+}
+
+static void render_video(View *view)
+{
+    Playback *video = &view->video;
+    static const char *const ru[] = { "Озвучка", "Источник", "Серия", "Плеер" };
+    static const char *const en[] = { "Dub", "Source", "Episode", "Player" };
+    ui_font_text(25, 97, 430, 0, accent, TR(ru[video->level], en[video->level]));
+    if (video->level == VIDEO_PLAYER) {
+        ui_font_text(25, 121, 420, 0, video->player == PLAYER_TILEFINCH ? accent : white,
+                     TR("Tilefinch — внешний плеер (эксперимент)", "Tilefinch — external player (experimental)"));
+        ui_font_text(25, 146, 420, 0, video->player == PLAYER_PROVIDER ? accent : white,
+                     TR("Страница источника — браузер PSP", "Provider page — PSP browser"));
+        const char *message = "";
+        switch (view->video_status) {
+        case -1: message = TR("Открываем выбранный источник…", "Opening the selected source…"); break;
+        case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
+        case VIDEO_PLAYER_MISSING: message = TR("В PSP/GAME/TILEFINCH нужен один установленный слот",
+                                                "PSP/GAME/TILEFINCH needs one installed slot"); break;
+        case VIDEO_CONFIG_ERROR: message = TR("Не удалось подготовить настройки Tilefinch", "Could not prepare Tilefinch configuration"); break;
+        case VIDEO_LAUNCH_ERROR: message = TR("Не удалось запустить выбранный плеер", "Could not launch the selected player"); break;
+        }
+        ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
+            TR("Для HLS нужен подходящий декодер. Браузер PSP открывает страницу, но может не воспроизвести ролик.",
+               "HLS needs a compatible decoder. The PSP browser opens the page but may not play it."));
+    } else if (view->video_status == LOADING) {
+        ui_font_text(25, 125, 420, 0, white, TR("Загрузка…", "Loading…"));
+    } else if (video->count <= 0) {
+        ui_font_text(25, 125, 420, 0, white, video->count < 0 ?
+                     TR("Запрос не удался. X: повторить", "Request failed. X: retry") :
+                     TR("Нет доступных вариантов", "No options available"));
+    } else {
+        int first = video->selected / 5 * 5;
+        for (int i = first; i < first + 5 && i < video->count; ++i)
+            ui_font_text(25, 118 + (i - first) * 21, 420, 0,
+                         i == video->selected ? accent : white, video->choices[i].name);
+    }
+}
+
 static void render_details(View *view, const Release *summary)
 {
     const ReleaseDetails *detail = &view->release;
@@ -149,7 +232,7 @@ static void render_details(View *view, const Release *summary)
         &detail->release : summary;
     char label[192];
     if (view->detail_tab == INFO) {
-        artwork_draw(view->offset, 21, 99, 92, 130);
+        draw_image(view, 21, 99, 92, 130);
         ui_font_text(124, 99, 328, 1, white, title(view, release));
         if (view->detail_status == LOADING)
             snprintf(label, sizeof(label), "%s", TR("Загрузка…", "Loading…"));
@@ -188,10 +271,12 @@ static void render_details(View *view, const Release *summary)
         if (!detail->screenshot_count) ui_font_text(25, 113, 430, 1, white, view->detail_status == FAILED ?
             TR("Скриншоты недоступны", "Screenshots unavailable") : TR("Нет скриншотов", "No screenshots"));
         else {
-            artwork_draw(view->offset, 80, 96, 320, 133);
+            draw_image(view, 80, 96, 320, 133);
             snprintf(label, sizeof(label), "%u / %u", (unsigned int)view->screenshot + 1, (unsigned int)detail->screenshot_count);
             ui_font_text(25, 104, 72, 0, white, label);
         }
+    } else if (view->detail_tab == VIDEO) {
+        render_video(view);
     } else {
         for (int i = 0; i <= 5; ++i) {
             snprintf(label, sizeof(label), "%s %s", view->bookmark == i ? ">" : " ",
@@ -210,21 +295,29 @@ static void render(View *view, const Profile *profile, const char *version, cons
     size_t end = start + ROWS < count ? start + ROWS : count;
     int list_content = view->tab < ACCOUNT && !view->details && (!page || page->status == LOADED);
     sceGuStart(GU_DIRECT, display_list);
-    sceGuClearColor(background);
+    sceGuClearColor(view->fullscreen && !view->debug ? 0xff000000 : background);
     sceGuClear(GU_COLOR_BUFFER_BIT);
+    if (view->fullscreen && !view->debug) {
+        sceGuFinish();
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+        ui_font_target(view->offset);
+        draw_image(view, 0, 0, WIDTH, HEIGHT);
+        present(view);
+        return;
+    }
     rectangle(0, 0, WIDTH, 57, panel);
     rectangle(0, 56, WIDTH, 1, accent);
     rectangle(12 + view->tab * 93, 32, 90, 21, highlight);
     rectangle(0, 244, WIDTH, 28, panel);
-    if (view->details || view->tab == ACCOUNT || !list_content || !count) {
+    if (view->debug || view->details || view->tab == ACCOUNT || !list_content || !count) {
         rectangle(14, 91, 452, 143, panel);
     } else {
         for (size_t i = start; i < end; ++i) {
             short y = (short)(88 + (i - start) * 25);
-            rectangle(14, y, view->settings->artwork ? 331 : 452, 22, i == selected ? highlight : panel);
+            rectangle(14, y, view->settings->list_posters ? 331 : 452, 22, i == selected ? highlight : panel);
             if (i == selected) rectangle(14, y, 3, 22, accent);
         }
-        if (view->settings->artwork) rectangle(351, 88, 115, 146, panel);
+        if (view->settings->list_posters) rectangle(351, 88, 115, 146, panel);
     }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
@@ -237,28 +330,36 @@ static void render(View *view, const Profile *profile, const char *version, cons
     const char *heading = view->tab == DISCOVER ? TR(shelves[view->shelf], shelves_en[view->shelf]) :
         view->tab == LIBRARY ? TR(lists[view->list], lists_en[view->list]) : view->tab == FIND ? view->query :
         view->tab == ACCOUNT ? TR("Аккаунт Anixart", "Anixart account") : TR("Настройки", "Preferences");
-    static const char *const detail_ru[] = { "О тайтле", "Описание", "Комментарии", "Скриншоты", "Добавить в список" };
-    static const char *const detail_en[] = { "About", "Description", "Comments", "Screenshots", "Add to list" };
-    ui_font_text(14, 62, 330, 1, white, view->details ? TR(detail_ru[view->detail_tab], detail_en[view->detail_tab]) : heading);
+    static const char *const detail_ru[] = { "О тайтле", "Описание", "Комментарии", "Скриншоты", "Добавить в список", "Смотреть" };
+    static const char *const detail_en[] = { "About", "Description", "Comments", "Screenshots", "Add to list", "Watch" };
+    ui_font_text(14, 62, 330, 1, white, view->debug ? "Debug" : view->details ?
+                 TR(detail_ru[view->detail_tab], detail_en[view->detail_tab]) : heading);
     char label[128];
     const char *footer = TR("L/R: раздел  Влево/вправо: подборка  X: открыть", "L/R: tab  Left/right: shelf  X: open");
-    if (view->details) {
+    if (view->debug) {
+        render_debug(view);
+        ui_font_text(14, 246, 452, 0, muted, TR("X: снимок в журнал  □: сброс пика heap  O: назад", "X: log snapshot  □: reset heap peak  O: back"));
+        present(view);
+        return;
+    } else if (view->details) {
         render_details(view, items[selected]);
-        footer = TR("Влево/вправо: раздел  Вверх/вниз: листать  O: назад", "Left/right: section  Up/down: browse  O: back");
-        if (view->detail_tab == BOOKMARK) footer = TR("Вверх/вниз: список  X: сохранить  O: назад", "Up/down: list  X: save  O: back");
-        if (view->detail_tab == INFO) footer = TR("Вправо: описание  △: в список  O: назад", "Right: description  △: add to list  O: back");
+        footer = TR("L/R: раздел  Вверх/вниз: листать  O: назад", "L/R: section  Up/down: browse  O: back");
+        if (view->detail_tab == BOOKMARK) footer = TR("L/R: раздел  Вверх/вниз: список  X: сохранить", "L/R: section  Up/down: list  X: save");
+        if (view->detail_tab == INFO) footer = TR("L/R: раздел  X: смотреть  △: в список  O: назад", "L/R: section  X: watch  △: add to list  O: back");
+        if (view->detail_tab == GALLERY) footer = TR("L/R: раздел  X: полный экран  O: назад", "L/R: section  X: fullscreen  O: back");
+        if (view->detail_tab == VIDEO) footer = TR("L/R: раздел  Вверх/вниз: выбор  X: далее  O: назад", "L/R: section  Up/down: select  X: next  O: back");
         if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
             TR("□/△: страницы комментариев", "□/△: comment pages"));
     } else if (view->tab == OPTIONS) {
         const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
                                view->settings->language == LANGUAGE_RUSSIAN ? "Русский" : "English";
         const char *yes = TR("Вкл.", "On"), *no = TR("Выкл.", "Off");
-        const char *values[] = { language, view->settings->artwork ? yes : no, view->settings->hide_spoilers ? yes : no, "" };
-        const char *const ru[] = { "Язык", "Изображения", "Скрывать спойлеры", "Закрыть Hikari" };
-        const char *const en[] = { "Language", "Images", "Hide spoilers", "Close Hikari" };
-        for (int i = 0; i < 4; ++i) {
-            ui_font_text(25, 102 + i * 27, 235, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
-            ui_font_text(290, 102 + i * 27, 140, 0, muted, values[i]);
+        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "" };
+        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Debug: память и ресурсы", "Закрыть Hikari" };
+        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Debug: memory and resources", "Close Hikari" };
+        for (int i = 0; i < OPTIONS_COUNT; ++i) {
+            ui_font_text(25, 96 + i * 24, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
+            ui_font_text(290, 96 + i * 24, 140, 0, muted, values[i]);
         }
         if (view->notice) ui_font_text(25, 213, 430, 0, accent, TR("Настройки не записаны", "Could not save settings"));
         footer = TR("L/R: раздел  Вверх/вниз: выбор  X: изменить или закрыть", "L/R: tab  Up/down: select  X: change or close");
@@ -303,10 +404,10 @@ static void render(View *view, const Profile *profile, const char *version, cons
         for (size_t i = start; i < end; ++i) {
             const Release *release = items[i];
             int y = (int)(90 + (i - start) * 25);
-            ui_font_text(25, y, view->settings->artwork ? 275 : 360, 0, i == selected ? white : muted, title(view, release));
-            ui_font_text(view->settings->artwork ? 304 : 413, y, 42, 0, muted, release->year);
+            ui_font_text(25, y, view->settings->list_posters ? 275 : 360, 0, i == selected ? white : muted, title(view, release));
+            ui_font_text(view->settings->list_posters ? 304 : 413, y, 42, 0, muted, release->year);
         }
-        if (view->settings->artwork) artwork_draw(view->offset, 354, 91, 109, 140);
+        if (view->settings->list_posters) draw_image(view, 354, 91, 109, 140);
         if (page && (page->page || page->next))
             snprintf(label, sizeof(label), "%s %d%s", TR("Стр.", "Page"), page->page + 1, page->next ? " >" : "");
         else snprintf(label, sizeof(label), "%u-%u / %u%s", (unsigned int)(start + 1),
@@ -338,6 +439,46 @@ static void update_profile_counts(Profile *profile, const char *token, const Cat
     }
 }
 
+static int provider_browser(View *view, char url[VIDEO_URL_SIZE])
+{
+    const unsigned int memory_size = 3 * 1024 * 1024;
+    void *memory = memalign(64, memory_size);
+    if (!memory) return VIDEO_LAUNCH_ERROR;
+    memset(memory, 0, memory_size);
+    pspUtilityHtmlViewerParam params = {
+        .memaddr = memory, .memsize = memory_size, .initialurl = url, .numtabs = 1,
+        .interfacemode = PSP_UTILITY_HTMLVIEWER_INTERFACEMODE_FULL,
+        .cookiemode = PSP_UTILITY_HTMLVIEWER_COOKIEMODE_DISABLED,
+        .textsize = PSP_UTILITY_HTMLVIEWER_TEXTSIZE_NORMAL,
+        .displaymode = PSP_UTILITY_HTMLVIEWER_DISPLAYMODE_FIT,
+        .disconnectmode = PSP_UTILITY_HTMLVIEWER_DISCONNECTMODE_DISABLE
+    };
+    params.base.size = sizeof(params);
+    params.base.graphicsThread = 17;
+    params.base.accessThread = 19;
+    params.base.fontThread = 18;
+    params.base.soundThread = 16;
+    sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_LANGUAGE, &params.base.language);
+    sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_BUTTON_SWAP, &params.base.buttonSwap);
+    int rc = sceUtilityHtmlViewerInitStart(&params);
+    while (rc >= 0) {
+        sceGuStart(GU_DIRECT, display_list);
+        sceGuClearColor(0xff000000);
+        sceGuClear(GU_COLOR_BUFFER_BIT);
+        sceGuFinish();
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+        int status = sceUtilityHtmlViewerGetStatus();
+        if (status < 0) { rc = status; break; }
+        if (status == PSP_UTILITY_DIALOG_NONE || status == PSP_UTILITY_DIALOG_FINISHED) break;
+        if (status == PSP_UTILITY_DIALOG_VISIBLE) sceUtilityHtmlViewerUpdate(1);
+        if (status == PSP_UTILITY_DIALOG_QUIT) rc = sceUtilityHtmlViewerShutdownStart();
+        present(view);
+    }
+    hikari_log("Video: PSP browser result 0x%08X, peak memory %u bytes", (unsigned int)rc, params.memused);
+    free(memory);
+    return rc < 0 ? VIDEO_LAUNCH_ERROR : VIDEO_OK;
+}
+
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
                    const char *token, Settings *settings, const CatalogActions *actions)
 {
@@ -348,7 +489,6 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     const Release *items[CATALOG_LIMIT];
     unsigned int previous = 0xffffffffu;
     int stats_requested = 0, settings_from = DISCOVER;
-    char shown_image[IMAGE_URL_CAPACITY] = "";
     init_display(&view);
     for (;;) {
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
@@ -371,17 +511,22 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
+        if (view.details && view.detail_tab == VIDEO && view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
+            artwork_request("", 0);
+            render(&view, profile, version, items, count, *selected, page, source);
+            view.video.count = actions->video_choices(token, &view.video);
+            view.video.selected = 0;
+            view.video_status = LOADED;
+        }
         const char *image = "";
-        if (settings->artwork && count) {
+        if (count) {
             if (view.details && view.detail_tab == GALLERY && view.release.screenshot_count)
                 image = view.release.screenshots[view.screenshot];
-            else if (!view.details || view.detail_tab == INFO)
+            else if ((view.details && view.detail_tab == INFO) || (!view.details && settings->list_posters))
                 image = view.details && view.release.release.image[0] ? view.release.release.image : items[*selected]->image;
         }
-        if (strcmp(shown_image, image) != 0) {
-            snprintf(shown_image, sizeof(shown_image), "%s", image);
-            artwork_load(image);
-        }
+        artwork_request(image, view.details && view.detail_tab == GALLERY && *image);
+        artwork_poll();
         render(&view, profile, version, items, count, *selected, page, source);
         if (view.tab == ACCOUNT && !stats_requested) {
             stats_requested = 1;
@@ -392,15 +537,46 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
         }
 
-        unsigned int pressed = 0;
+        unsigned int pressed = 0, idle_frames = 0;
         while (!pressed) {
             SceCtrlData pad;
             if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
+            if (!pressed && (artwork_poll() || (view.debug && ++idle_frames >= 20))) {
+                idle_frames = 0;
+                render(&view, profile, version, items, count, *selected, page, source);
+            }
         }
-        if (pressed & PSP_CTRL_CIRCLE) {
-            if (view.details && view.detail_tab != INFO) view.detail_tab = INFO;
+        if ((previous & (PSP_CTRL_START | PSP_CTRL_SELECT)) == (PSP_CTRL_START | PSP_CTRL_SELECT)) {
+            view.debug = !view.debug;
+            view.notice = 0;
+        } else if (view.debug) {
+            if (pressed & PSP_CTRL_CIRCLE) view.debug = view.notice = 0;
+            else if (pressed & PSP_CTRL_SQUARE) { diagnostics_heap(1); view.notice = 0; }
+            else if (pressed & PSP_CTRL_CROSS) {
+                HeapStats heap = diagnostics_heap(0);
+                ArtworkStats art = artwork_stats();
+                hikari_log("Debug: heap=%u peak_sample=%u arena=%u system_free=%u system_largest=%u vram_frames=%u json_peak=%u artwork=%u hits=%u downloads=%u failures=%u jpeg_bytes=%u cpu_mhz=%d",
+                    (unsigned)heap.used, (unsigned)heap.peak, (unsigned)heap.arena,
+                    (unsigned)sceKernelTotalFreeMemSize(), (unsigned)sceKernelMaxFreeMemSize(), FRAME_BYTES * 2,
+                    (unsigned)api_json_peak(), (unsigned)art.image_bytes, art.hits, art.downloads, art.failures,
+                    (unsigned)art.network_bytes, scePowerGetCpuClockFrequencyInt());
+                hikari_log_sync();
+                view.notice = log_status >= 0;
+            }
+        } else if (view.fullscreen) {
+            if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) view.fullscreen = 0;
+            else if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT | PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
+                size_t shots = view.release.screenshot_count;
+                int forward = !!(pressed & (PSP_CTRL_RIGHT | PSP_CTRL_RTRIGGER));
+                view.screenshot = (view.screenshot + (forward ? 1 : shots - 1)) % shots;
+            }
+        } else if (pressed & PSP_CTRL_CIRCLE) {
+            if (view.details && view.detail_tab == VIDEO && view.video.level > VIDEO_DUB) {
+                --view.video.level;
+                view.video_status = LOADING;
+            } else if (view.details && view.detail_tab != INFO) view.detail_tab = INFO;
             else if (view.details) {
                 view.details = 0;
                 if (view.tab == LIBRARY && view.bookmark_changed) view.library = (Page){ .status = LOADING };
@@ -408,8 +584,9 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             else if (view.tab == DISCOVER && view.more.status) view.more = (Page){0};
             else if (view.tab == OPTIONS) { view.tab = settings_from; view.notice = 0; }
         } else if (view.details) {
-            if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
-                view.detail_tab = (view.detail_tab + (pressed & PSP_CTRL_RIGHT ? 1 : 4)) % 5;
+            if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT | PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
+                int forward = !!(pressed & (PSP_CTRL_RIGHT | PSP_CTRL_RTRIGGER));
+                view.detail_tab = (view.detail_tab + (forward ? 1 : DETAIL_TABS - 1)) % DETAIL_TABS;
                 view.notice = 0;
                 if (view.detail_tab == COMMENTS && view.comment_count == -2) {
                     render(&view, profile, version, items, count, *selected, page, source);
@@ -418,6 +595,38 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 }
             } else if ((pressed & PSP_CTRL_TRIANGLE) && view.detail_tab == INFO) {
                 view.detail_tab = BOOKMARK;
+            } else if ((pressed & PSP_CTRL_CROSS) && view.detail_tab == INFO) {
+                view.detail_tab = VIDEO;
+            } else if (view.detail_tab == VIDEO) {
+                Playback *video = &view.video;
+                if (video->level == VIDEO_PLAYER) {
+                    if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
+                        video->player = (video->player + 1) % PLAYER_COUNT;
+                        view.video_status = VIDEO_OK;
+                    } else if (pressed & PSP_CTRL_CROSS) {
+                        char url[VIDEO_URL_SIZE];
+                        view.video_status = -1;
+                        render(&view, profile, version, items, count, *selected, page, source);
+                        view.video_status = actions->video_url(token, video, url);
+                        if (view.video_status == VIDEO_OK) {
+                            if (video->player == PLAYER_TILEFINCH) view.video_status = actions->video_launch(url);
+                            else view.video_status = provider_browser(&view, url);
+                            previous = 0xffffffffu;
+                        }
+                        secret_clear(url, sizeof(url));
+                    }
+                } else if (video->count > 0) {
+                    if (pressed & PSP_CTRL_UP) video->selected = (video->selected + video->count - 1) % video->count;
+                    if (pressed & PSP_CTRL_DOWN) video->selected = (video->selected + 1) % video->count;
+                    if (pressed & PSP_CTRL_CROSS) {
+                        int id = video->choices[video->selected].id;
+                        if (video->level == VIDEO_DUB) video->dub = id;
+                        else if (video->level == VIDEO_SOURCE) video->source = id;
+                        else video->episode = id;
+                        ++video->level;
+                        view.video_status = video->level == VIDEO_PLAYER ? VIDEO_OK : LOADING;
+                    }
+                } else if (video->count < 0 && (pressed & PSP_CTRL_CROSS)) view.video_status = LOADING;
             } else if (view.detail_tab == BOOKMARK) {
                 if (pressed & PSP_CTRL_UP) view.bookmark = (view.bookmark + 5) % 6;
                 if (pressed & PSP_CTRL_DOWN) view.bookmark = (view.bookmark + 1) % 6;
@@ -442,6 +651,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 size_t shots = view.release.screenshot_count;
                 if (pressed & PSP_CTRL_DOWN) view.screenshot = (view.screenshot + 1) % shots;
                 if (pressed & PSP_CTRL_UP) view.screenshot = (view.screenshot + shots - 1) % shots;
+                if (pressed & PSP_CTRL_CROSS) view.fullscreen = 1;
             } else if (view.detail_tab == COMMENTS) {
                 if ((pressed & PSP_CTRL_TRIANGLE && view.comment_count > 0 && view.comment_page < 9999) ||
                     (pressed & PSP_CTRL_SQUARE && view.comment_page > 0) ||
@@ -472,13 +682,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             view.tab = OPTIONS;
             view.notice = 0;
         } else if (view.tab == OPTIONS) {
-            if (pressed & PSP_CTRL_UP) view.option = (view.option + 3) % 4;
-            if (pressed & PSP_CTRL_DOWN) view.option = (view.option + 1) % 4;
+            if (pressed & PSP_CTRL_UP) view.option = (view.option + OPTIONS_COUNT - 1) % OPTIONS_COUNT;
+            if (pressed & PSP_CTRL_DOWN) view.option = (view.option + 1) % OPTIONS_COUNT;
             if (pressed & PSP_CTRL_CROSS) {
-                if (view.option == 3) break;
-                if (view.option == 0) settings->language = (settings->language + 1) % 3;
-                if (view.option == 1) settings->artwork = !settings->artwork;
-                if (view.option == 2) settings->hide_spoilers = !settings->hide_spoilers;
+                if (view.option == SET_EXIT) break;
+                if (view.option == SET_DEBUG) { view.debug = 1; view.notice = 0; continue; }
+                if (view.option == SET_LANGUAGE) settings->language = (settings->language + 1) % 3;
+                if (view.option == SET_POSTERS) settings->list_posters = !settings->list_posters;
+                if (view.option == SET_SPOILERS) settings->hide_spoilers = !settings->hide_spoilers;
                 view.notice = settings_save(settings) != 0;
             }
         } else if (view.tab == ACCOUNT) {
@@ -546,6 +757,9 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 view.comment_count = -2;
                 view.comment_page = view.reveal = view.notice = 0;
                 view.bookmark_changed = 0;
+                view.video.release = items[*selected]->id;
+                view.video.level = VIDEO_DUB;
+                view.video_status = LOADING;
                 view.release = (ReleaseDetails){0};
                 view.detail_status = LOADING;
                 render(&view, profile, version, items, count, *selected, page, source);

@@ -2,6 +2,7 @@
 #define HIKARI_CATALOG_UI_H
 
 #include "api.h"
+#include "playback.h"
 #include "settings.h"
 
 enum LibraryList { WATCHING, PLANNED, COMPLETED, ON_HOLD, DROPPED, FAVORITES, HISTORY, SEARCH,
@@ -13,6 +14,9 @@ typedef struct {
     int (*comments)(const char *token, int id, int page, ReleaseComment *result, size_t capacity);
     int (*bookmark)(const char *token, int id, int old_status, int new_status);
     int (*profile)(const char *token, int id, Profile *result);
+    int (*video_choices)(const char *token, Playback *video);
+    int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
+    int (*video_launch)(const char *url);
 } CatalogActions;
 
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,

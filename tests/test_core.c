@@ -1,6 +1,9 @@
 #include "api.h"
 #include "http_response.h"
+#include "playback.h"
+#include "tilefinch_media.h"
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -193,6 +196,35 @@ static void file_tests(void)
     assert(token_file_save(executable, "valid") < 0);
     rmdir(path); rmdir(config); rmdir(dir);
 }
+static uint32_t little_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void video_tests(void)
+{
+    const char *page = "file:[{\"id\":\"s1\",\"file\":\"[480p]//cache.libria.fun/wrong.m3u8\"},"
+        "{\"id\":\"s2\",\"file\":\"[720p]//cache.libria.fun/hi.m3u8,[480p]https:\\/\\/cache.libria.fun\\/low.m3u8?a=1&b=2\"}]";
+    char url[VIDEO_URL_SIZE];
+    assert(playback_libria_url(page, 2, url) == 0);
+    assert(!strcmp(url, "https://cache.libria.fun/low.m3u8?a=1&b=2"));
+    assert(playback_libria_url(page, 99, url) == -1);
+    assert(!playback_url_valid("https://user@cache.libria.fun/file.m3u8"));
+    assert(!playback_media_url("https://cache.libria.fun/page?file=.m3u8"));
+
+    char html[TF_HTML_CAPACITY];
+    unsigned char index[TF_INDEX_CAPACITY];
+    size_t size;
+    int length = tilefinch_media_document("https://cache.libria.fun/low.m3u8?a=1&b=2", html, index, &size);
+    assert(length > 0 && (size_t)length == strlen(html));
+    assert(strstr(html, "<video controls") && strstr(html, "?a=1&amp;b=2\""));
+    assert(!memcmp(index, "TFOFF01", 8) && little_u32(index + 8) == 5 && little_u32(index + 12) == 1);
+    assert(little_u32(index + 20) == 1 && little_u32(index + 28) == 4 && little_u32(index + 32) == (uint32_t)length);
+    assert(little_u32(index + 128) == strlen("Hikari video"));
+    assert(size == 128 + 4 + strlen("Hikari video") + 4 + strlen(TF_STARTUP_URL) + 8);
+    assert(tilefinch_media_document("https://site.example/player.html", html, index, &size) == -1);
+}
+
 int main(void)
 {
     api_json_init();
@@ -211,7 +243,7 @@ int main(void)
     assert(url_encode("a &=%+я", encoded, sizeof(encoded)) == 0);
     assert(!strcmp(encoded, "a%20%26%3D%25%2B%D1%8F"));
     assert(url_encode("&", encoded, 3) < 0);
-    json_tests(); file_tests();
-    puts("All HTTP, JSON, URL encoding and token-file tests passed.");
+    json_tests(); file_tests(); video_tests();
+    puts("All HTTP, JSON, URL encoding, token-file and video handoff tests passed.");
     return 0;
 }

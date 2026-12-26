@@ -4,6 +4,9 @@
 #include "api.h"
 #include "catalog_ui.h"
 #include "osk.h"
+#include "artwork.h"
+#include "diagnostics.h"
+#include <limits.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,9 +20,10 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
-#define HIKARI_VERSION "dev.3"
+#define HIKARI_VERSION "0.3.0"
 static Settings settings;
 static int active_profile_id;
+static int network_profile;
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -58,6 +62,7 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
     void (*message)(const char *, ...) = quiet ? hikari_log : report;
     char *body = malloc(HTTP_BODY_LIMIT + 1);
     if (!body) { message("%s: out of memory", stage); return NULL; }
+    diagnostics_sample_heap();
     HttpResponse response;
     char diagnostic[160];
     int rc = search == 2 ? https_api_post(path, form, &response, body, HTTP_BODY_LIMIT,
@@ -74,6 +79,7 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
         root = api_json_parse(body, response.length);
         if (!root) message("%s: invalid JSON or memory limit", stage);
     }
+    diagnostics_sample_heap();
     secret_clear(body, HTTP_BODY_LIMIT + 1);
     free(body);
     return root;
@@ -315,6 +321,81 @@ static int change_bookmark(const char *token, int id, int old_status, int new_st
     return rc;
 }
 
+static int video_choices(const char *token, Playback *video)
+{
+    char path[96];
+    const char *array, *key;
+    if (video->level == VIDEO_DUB) {
+        snprintf(path, sizeof(path), "/episode/%d", video->release);
+        array = "types";
+        key = "id";
+    } else if (video->level == VIDEO_SOURCE) {
+        snprintf(path, sizeof(path), "/episode/%d/%d", video->release, video->dub);
+        array = "sources";
+        key = "id";
+    } else {
+        snprintf(path, sizeof(path), "/episode/%d/%d/%d?sort=1", video->release, video->dub, video->source);
+        array = "episodes";
+        key = "position";
+    }
+    cJSON *root = authenticated_request("Episode list", path, token, NULL, 1, 0);
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, array);
+    int code, count = 0;
+    if (api_code(root, &code) != 0 || code != 0 || !cJSON_IsArray(items)) count = -1;
+    else {
+        const cJSON *item;
+        cJSON_ArrayForEach(item, items) {
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, key);
+            if (!cJSON_IsNumber(id) || id->valueint < 0 || id->valuedouble != id->valueint) continue;
+            const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+            VideoChoice *choice = &video->choices[count++];
+            choice->id = id->valueint;
+            if (cJSON_IsString(name) && *name->valuestring) utf8_copy(choice->name, sizeof(choice->name), name->valuestring);
+            else snprintf(choice->name, sizeof(choice->name), "#%d", choice->id);
+            if (count == VIDEO_CHOICES) break;
+        }
+    }
+    cJSON_Delete(root);
+    return count;
+}
+
+static int video_url(const char *token, const Playback *video, char url[VIDEO_URL_SIZE])
+{
+    char path[96], provider[VIDEO_URL_SIZE];
+    snprintf(path, sizeof(path), "/episode/target/%d/%d/%d", video->release, video->source, video->episode);
+    cJSON *root = authenticated_request("Episode target", path, token, NULL, 1, 0);
+    const cJSON *episode = cJSON_GetObjectItemCaseSensitive(root, "episode");
+    const cJSON *link = cJSON_GetObjectItemCaseSensitive(episode, "url");
+    int code, valid = api_code(root, &code) == 0 && code == 0 && cJSON_IsString(link) && playback_url_valid(link->valuestring);
+    if (valid) strcpy(provider, link->valuestring);
+    cJSON_Delete(root);
+    if (!valid) return VIDEO_SOURCE_ERROR;
+    if (video->player == PLAYER_TILEFINCH && !strncmp(provider, "https://anixart.libria.fun/", sizeof("https://anixart.libria.fun/") - 1)) {
+        enum { PAGE_LIMIT = 128 * 1024 };
+        char *body = malloc(PAGE_LIMIT + 1);
+        if (!body) return VIDEO_SOURCE_ERROR;
+        HttpResponse response;
+        char diagnostic[128];
+        int rc = https_libria_page(provider, &response, body, PAGE_LIMIT, diagnostic, sizeof(diagnostic));
+        hikari_log("Libria player page: transport %d, HTTP %d", rc, response.status);
+        if (!rc && response.status == 200) {
+            body[response.length] = '\0';
+            int resolved = playback_libria_url(body, video->episode, url);
+            free(body);
+            if (resolved == 0) return VIDEO_OK;
+        } else free(body);
+        return VIDEO_SOURCE_ERROR;
+    }
+    if (video->player == PLAYER_TILEFINCH && !playback_media_url(provider)) return VIDEO_SOURCE_ERROR;
+    strcpy(url, provider);
+    return VIDEO_OK;
+}
+
+static int launch_video(const char *url)
+{
+    return playback_launch_tilefinch(settings.executable, url, network_profile);
+}
+
 static int run_session(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)
 {
     int rc = psp_net_seed();
@@ -360,6 +441,7 @@ int main(int argc, char *argv[])
 {
     const char *executable = argc > 0 ? argv[0] : NULL;
     settings_load(&settings, executable);
+    playback_restore_tilefinch(executable);
     api_json_init();
     int log_status = hikari_log_open(executable);
     SceUID thread = sceKernelCreateThread("Hikari Exit", exit_thread, 0x11, 0x1000, 0, NULL);
@@ -379,6 +461,7 @@ int main(int argc, char *argv[])
     const char *stage;
     int selected_profile;
     int rc = psp_net_start(HIKARI_WIFI_PROFILE, &selected_profile, &stage);
+    network_profile = selected_profile > 0 ? selected_profile : HIKARI_WIFI_PROFILE;
     if (selected_profile != 0)
         report("Selected Wi-Fi profile: %d", selected_profile);
     if (rc < 0) {
@@ -388,8 +471,11 @@ int main(int argc, char *argv[])
     } else {
         report("Wi-Fi connected (GOT_IP)");
         if (run_session(executable, &catalog, token, &profile) == 0) {
-            const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile };
+            const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile,
+                                             video_choices, video_url, launch_video };
+            if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
+            artwork_stop();
             if (ui_status < 0) report("Could not initialize the UI font.");
         }
         psp_net_stop();

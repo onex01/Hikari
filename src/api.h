@@ -34,6 +34,7 @@ enum TokenFileResult { TOKEN_FILE_OK, TOKEN_FILE_MISSING, TOKEN_FILE_IO,
 void secret_clear(void *data, size_t size);
 int url_encode(const char *input, char *output, size_t capacity);
 unsigned int utf8_next(const unsigned char **text);
+void utf8_copy(char *out, size_t capacity, const char *text);
 int token_valid(const char *token);
 int token_file_read(const char *executable, char token[TOKEN_CAPACITY]);
 int token_file_save(const char *executable, const char *token);

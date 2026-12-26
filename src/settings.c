@@ -26,7 +26,7 @@ void settings_load(Settings *settings, const char *executable)
     while (fgets(line, sizeof(line), file)) {
         if (!strcmp(line, "language=ru\n")) settings->language = LANGUAGE_RUSSIAN;
         else if (!strcmp(line, "language=en\n")) settings->language = LANGUAGE_ENGLISH;
-        else if (!strcmp(line, "artwork=0\n")) settings->artwork = 0;
+        else if (!strcmp(line, "artwork=0\n") || !strcmp(line, "list_posters=0\n")) settings->list_posters = 0;
         else if (!strcmp(line, "spoilers=1\n")) settings->hide_spoilers = 0;
     }
     fclose(file);
@@ -39,8 +39,8 @@ int settings_save(const Settings *settings)
     if (path_for(settings->executable, "settings.ini", path) != 0) return -1;
     FILE *file = fopen(path, "w");
     if (!file) return -1;
-    int rc = fprintf(file, "language=%s\nartwork=%d\nspoilers=%d\n", languages[settings->language],
-                     settings->artwork, !settings->hide_spoilers);
+    int rc = fprintf(file, "language=%s\nlist_posters=%d\nspoilers=%d\n", languages[settings->language],
+                     settings->list_posters, !settings->hide_spoilers);
     return fclose(file) == 0 && rc > 0 ? 0 : -1;
 }
 

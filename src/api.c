@@ -237,8 +237,9 @@ static int episode_count(const cJSON *item, const char *key)
     return value->valueint;
 }
 
-static void copy_utf8(char *out, size_t capacity, const char *text)
+void utf8_copy(char *out, size_t capacity, const char *text)
 {
+    if (!capacity) return;
     size_t length = strlen(text);
     if (length >= capacity) {
         length = capacity - 1;
@@ -251,7 +252,7 @@ static void copy_utf8(char *out, size_t capacity, const char *text)
 static void read_text(const cJSON *item, const char *key, char *out, size_t capacity)
 {
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(item, key);
-    copy_utf8(out, capacity, cJSON_IsString(value) ? value->valuestring : "");
+    utf8_copy(out, capacity, cJSON_IsString(value) ? value->valuestring : "");
 }
 
 static void release_fields(const cJSON *item, Release *release)
@@ -366,7 +367,7 @@ int api_profile(const cJSON *root, Profile *profile)
     if (!cJSON_IsObject(identity)) identity = root;
     const cJSON *login = cJSON_GetObjectItemCaseSensitive(identity, "login");
     if (cJSON_IsString(login) && login->valuestring[0])
-        copy_utf8(profile->login, sizeof(profile->login), login->valuestring);
+        utf8_copy(profile->login, sizeof(profile->login), login->valuestring);
     int id = episode_count(identity, "id");
     if (!id) id = episode_count(identity, "@id");
     if (!id) id = episode_count(cJSON_GetObjectItemCaseSensitive(root, "profileToken"), "profileId");

@@ -1,4 +1,5 @@
 #include "https.h"
+#include "diagnostics.h"
 #include "psp_net.h"
 
 #include <errno.h>
@@ -21,7 +22,7 @@
 
 #define API_HOST "api-s.anixsekai.com"
 
-enum { TLS_TIMEOUT_US = 20000000, HTTP_TIMEOUT_US = 60000000 };
+enum { TLS_TIMEOUT_US = 20000000, HTTP_TIMEOUT_US = 60000000, ASSET_TIMEOUT_US = 8000000 };
 
 extern const char hikari_api_ca_pem[];
 
@@ -83,7 +84,7 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
     return rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ? 0 : rc;
 }
 
-enum { FORM, JSON, SEARCH_JSON, IMAGE };
+enum { FORM, JSON, SEARCH_JSON, IMAGE, PROVIDER_PAGE };
 
 static int request_https(const char *host, const char *path, const char *form, int kind,
                          HttpResponse *response, char *body, size_t capacity,
@@ -137,9 +138,10 @@ static int request_https(const char *host, const char *path, const char *form, i
     if (rc != 0)
         goto tls_error;
     mbedtls_ssl_set_bio(&connection.ssl, &connection, send_data, receive_data, NULL);
+    diagnostics_sample_heap();
 
     phase = "TLS handshake";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : TLS_TIMEOUT_US);
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : TLS_TIMEOUT_US);
     do {
         rc = mbedtls_ssl_handshake(&connection.ssl);
     } while (retry_io(&connection, &rc));
@@ -163,15 +165,16 @@ static int request_https(const char *host, const char *path, const char *form, i
                   kind == SEARCH_JSON ? "API-Version: v2\r\n" : "");
     int request_length = snprintf(request, sizeof(request),
          "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
-        "Accept-Encoding: identity\r\nUser-Agent: Hikari/0.1 (PSP)\r\n"
+         "Accept-Encoding: identity\r\nUser-Agent: Hikari/0.3.0 (PSP)\r\n"
         "Connection: close\r\n%s\r\n%s", form != NULL ? "POST" : "GET", path,
-         host, kind == IMAGE ? "image/jpeg" : "application/json", content_headers, form != NULL ? form : "");
+          host, kind == IMAGE ? "image/jpeg" : kind == PROVIDER_PAGE ? "text/html" : "application/json",
+          content_headers, form != NULL ? form : "");
     if (request_length < 0 || (size_t)request_length >= sizeof(request)) {
         snprintf(diagnostic, diagnostic_size, "HTTPS request exceeds size limit");
         rc = -E2BIG;
         goto done;
     }
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : HTTP_TIMEOUT_US);
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
     size_t offset = 0;
     while (offset < (size_t)request_length) {
         do {
@@ -184,7 +187,7 @@ static int request_https(const char *host, const char *path, const char *form, i
     }
 
     phase = "HTTPS response read";
-    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind == IMAGE ? 8000000 : HTTP_TIMEOUT_US);
+    connection.deadline_us = sceKernelGetSystemTimeWide() + (kind >= IMAGE ? ASSET_TIMEOUT_US : HTTP_TIMEOUT_US);
     const char *message = http_read_response(read_https, &connection, response, body, capacity, &rc);
     if (rc < 0)
         goto tls_error;
@@ -204,6 +207,7 @@ tls_error: {
             rc = -EIO;
     }
 done:
+    diagnostics_sample_heap();
     mbedtls_platform_zeroize(request, sizeof(request));
     sceNetInetClose(connection.fd);
     mbedtls_ssl_free(&connection.ssl);
@@ -248,4 +252,18 @@ int https_image_request(const char *url, HttpResponse *response, char *body, siz
     }
     snprintf(diagnostic, diagnostic_size, "Unsupported image host or URL");
     return -EINVAL;
+}
+
+int https_libria_page(const char *url, HttpResponse *response, char *body, size_t capacity,
+                      char *diagnostic, size_t diagnostic_size)
+{
+    static const char host[] = "anixart.libria.fun";
+    static const char prefix[] = "https://anixart.libria.fun/public/iframe.php?";
+    *response = (HttpResponse){0};
+    if (strncmp(url, prefix, sizeof(prefix) - 1) || strpbrk(url, "\r\n\t #\\")) {
+        snprintf(diagnostic, diagnostic_size, "Unsupported provider URL");
+        return -EINVAL;
+    }
+    return request_https(host, url + 8 + sizeof(host) - 1, NULL, PROVIDER_PAGE,
+                         response, body, capacity, diagnostic, diagnostic_size);
 }

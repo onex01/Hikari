@@ -4,4 +4,6 @@
 
 	STUB_START "SystemCtrlForUser", 0x40090000, 0x00010005
 	STUB_FUNC  0xB364FBB4, sctrlKernelRand
+	STUB_FUNC  0xABA7F1B0, sctrlKernelLoadExecVSHMs2
+	STUB_FUNC  0xAF22D576, sctrlKernelLoadExecVSHEf2
 	STUB_END

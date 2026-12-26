@@ -9,6 +9,7 @@ token.txt.tmp
 token.txt.bak
 config/profile.txt
 settings.ini
+/cache/
 
 # Editor and OS files
 *~

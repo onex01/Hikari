@@ -12,5 +12,7 @@ int https_api_post(const char *path, const char *json, HttpResponse *response,
                    char *body, size_t capacity, char *diagnostic, size_t diagnostic_size);
 int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,
                         char *diagnostic, size_t diagnostic_size);
+int https_libria_page(const char *url, HttpResponse *response, char *body, size_t capacity,
+                      char *diagnostic, size_t diagnostic_size);
 
 #endif

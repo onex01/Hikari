@@ -7,7 +7,7 @@ mkdir -p build/host
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Isrc -Isrc/net -idirafter "$PSPDEV/psp/include" \
-    tests/test_core.c src/api.c src/net/http_response.c \
+    tests/test_core.c src/api.c src/net/http_response.c src/playback_url.c src/tilefinch_media.c \
     "${CJSON_LIB:-/usr/lib/x86_64-linux-gnu/libcjson.so.1.7.18}" \
     -o build/host/test_core
 ASAN_OPTIONS=detect_leaks=1 build/host/test_core
