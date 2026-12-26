@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 80 80">
+  <title>Hikari Home Hub</title>
+  <defs>
+    <linearGradient id="night" x2="1" y2="1">
+      <stop stop-color="#20141b"/><stop offset="1" stop-color="#3d202a"/>
+    </linearGradient>
+  </defs>
+  <rect width="80" height="80" rx="17" fill="url(#night)"/>
+  <rect x="1.5" y="1.5" width="77" height="77" rx="15.5" fill="none" stroke="#f85858" stroke-opacity=".44" stroke-width="1.5"/>
+  <path d="M19 60 33 20h8l-5 15h13l5-15h8L48 60h-8l5-17H33l-6 17z" fill="#f85858"/>
+  <path d="m66 12 1.6 4.4L72 18l-4.4 1.6L66 24l-1.6-4.4L60 18l4.4-1.6z" fill="#ffaaaa"/>
+</svg>

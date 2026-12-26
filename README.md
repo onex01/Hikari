@@ -1,6 +1,8 @@
 # Hikari
 
-![Иконка Hikari](assets/branding/ICON0.PNG)
+<p align="center">
+  <img src="assets/branding/icon0.svg" alt="Логотип Hikari" width="576">
+</p>
 
 Hikari — homebrew-клиент Anixart для Sony PlayStation Portable на C и PSPSDK.
 С ним можно пользоваться каталогом и личными списками Anixart и смотреть видео
