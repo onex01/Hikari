@@ -217,17 +217,19 @@ static int episode_count(const cJSON *item, const char *key)
     return value->valueint;
 }
 
-int api_catalog(const cJSON *root, Catalog *catalog)
+static void copy_utf8(char *out, size_t capacity, const char *text)
 {
-    const char *keys[] = { "recommendations", "watching", "discussing" };
-    int code, arrays = 0;
-    *catalog = (Catalog){0};
-    if (api_code(root, &code) || code != 0) return -1;
-    for (size_t k = 0; k < 3; ++k) {
-        const cJSON *array = cJSON_GetObjectItemCaseSensitive(root, keys[k]);
-        if (!array) continue;
-        if (!cJSON_IsArray(array)) return -1;
-        arrays++;
+    size_t length = strlen(text);
+    if (length >= capacity) {
+        length = capacity - 1;
+        while (length && ((unsigned char)text[length] & 0xc0) == 0x80) --length;
+    }
+    memcpy(out, text, length);
+    out[length] = 0;
+}
+
+static void add_releases(const cJSON *array, Catalog *catalog, unsigned int section)
+{
         const cJSON *item;
         cJSON_ArrayForEach(item, array) {
             const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
@@ -235,8 +237,13 @@ int api_catalog(const cJSON *root, Catalog *catalog)
                 !(id->valuedouble > 0 && id->valuedouble <= INT_MAX) ||
                 id->valuedouble != id->valueint) continue;
             int duplicate = 0;
-            for (size_t i = 0; i < catalog->count; ++i)
-                if (catalog->items[i].id == id->valueint) duplicate = 1;
+            for (size_t i = 0; i < catalog->count; ++i) {
+                if (catalog->items[i].id == id->valueint) {
+                    catalog->items[i].sections |= section;
+                    duplicate = 1;
+                    break;
+                }
+            }
             if (duplicate) continue;
             int named = 0;
             const char *names[] = { "title_original", "title_alt", "title_ru" };
@@ -251,8 +258,12 @@ int api_catalog(const cJSON *root, Catalog *catalog)
             }
             Release *release = &catalog->items[catalog->count++];
             release->id = id->valueint;
+            release->sections = section;
             const char *title = ascii_title(item);
             snprintf(release->title, sizeof(release->title), "%s", title ? title : "[No Latin title]");
+            const cJSON *russian = cJSON_GetObjectItemCaseSensitive(item, "title_ru");
+            copy_utf8(release->title_ru, sizeof(release->title_ru), cJSON_IsString(russian) ? russian->valuestring : "");
+            release->year[0] = 0;
             const cJSON *year = cJSON_GetObjectItemCaseSensitive(item, "year");
             if (cJSON_IsString(year) && strlen(year->valuestring) == 4 &&
                 strspn(year->valuestring, "0123456789") == 4)
@@ -260,6 +271,77 @@ int api_catalog(const cJSON *root, Catalog *catalog)
             release->episodes_released = episode_count(item, "episodes_released");
             release->episodes_total = episode_count(item, "episodes_total");
         }
+}
+
+int api_catalog(const cJSON *root, Catalog *catalog)
+{
+    static const char *const keys[] = { "recommendations", "watching", "discussing" };
+    static const unsigned int sections[] = { DISCOVER_RECOMMENDED, DISCOVER_WATCHING, DISCOVER_DISCUSSING };
+    int code, arrays = 0;
+    catalog->count = 0;
+    catalog->truncated = 0;
+    catalog->unavailable = 0;
+    if (api_code(root, &code) || code != 0) return -1;
+    for (size_t k = 0; k < 3; ++k) {
+        const cJSON *array = cJSON_GetObjectItemCaseSensitive(root, keys[k]);
+        if (!array) continue;
+        if (!cJSON_IsArray(array)) return -1;
+        ++arrays;
+        add_releases(array, catalog, sections[k]);
     }
     return arrays ? 0 : -1;
+}
+
+int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_next, int *total)
+{
+    int code;
+    if (api_code(root, &code) || code != 0) return -1;
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "content");
+    if (!items) items = cJSON_GetObjectItemCaseSensitive(root, "releases");
+    if (!cJSON_IsArray(items)) return -1;
+    const cJSON *count = cJSON_GetObjectItemCaseSensitive(root, "total_count");
+    *total = cJSON_IsNumber(count) && count->valueint >= 0 && count->valuedouble == count->valueint
+        ? count->valueint : -1;
+    const cJSON *pages = cJSON_GetObjectItemCaseSensitive(root, "total_page_count");
+    catalog->count = 0;
+    catalog->truncated = 0;
+    catalog->unavailable = 0;
+    add_releases(items, catalog, 0);
+    int count_items = cJSON_GetArraySize(items);
+    *has_next = 0;
+    if (count_items > 0 && cJSON_IsNumber(pages) && pages->valueint > 0 &&
+        pages->valuedouble == pages->valueint)
+        *has_next = page < pages->valueint - 1;
+    else if (count_items > 0 && *total >= 0)
+        *has_next = (long long)(page + 1LL) * count_items < *total;
+    return 0;
+}
+
+int api_profile(const cJSON *root, Profile *profile)
+{
+    int code;
+    if (api_code(root, &code) || code != 0) return -1;
+    const cJSON *identity = cJSON_GetObjectItemCaseSensitive(root, "profile");
+    if (!cJSON_IsObject(identity)) identity = root;
+    const cJSON *login = cJSON_GetObjectItemCaseSensitive(identity, "login");
+    if (cJSON_IsString(login) && login->valuestring[0] &&
+        !strchr(login->valuestring, '@'))
+        copy_utf8(profile->login, sizeof(profile->login), login->valuestring);
+    int id = episode_count(identity, "id");
+    if (!id) id = episode_count(identity, "@id");
+    if (id) profile->id = id;
+    const cJSON *rating = cJSON_GetObjectItemCaseSensitive(root, "rating_score");
+    if (cJSON_IsNumber(rating) && rating->valuedouble == rating->valueint) profile->rating = rating->valueint;
+    const cJSON *sponsor = cJSON_GetObjectItemCaseSensitive(root, "is_sponsor");
+    if (cJSON_IsBool(sponsor)) profile->sponsor = cJSON_IsTrue(sponsor);
+    static const char *const keys[] = { "watching_count", "plan_count", "completed_count", "hold_on_count", "dropped_count" };
+    for (size_t i = 0; i < 5; ++i) {
+        if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, keys[i])))
+            profile->counts[i] = episode_count(identity, keys[i]);
+    }
+    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, "favorite_count")))
+        profile->favorites = episode_count(identity, "favorite_count");
+    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, "watched_episode_count")))
+        profile->watched = episode_count(identity, "watched_episode_count");
+    return 0;
 }

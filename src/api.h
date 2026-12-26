@@ -10,8 +10,15 @@ typedef struct {
     char title[96];
     char year[5];
     int episodes_released, episodes_total;
+    unsigned int sections;
+    char title_ru[128];
 } Release;
-typedef struct { Release items[CATALOG_LIMIT]; size_t count; int truncated; } Catalog;
+typedef struct { Release items[CATALOG_LIMIT]; size_t count; int truncated, unavailable; } Catalog;
+enum { DISCOVER_RECOMMENDED = 1, DISCOVER_WATCHING = 2, DISCOVER_DISCUSSING = 4 };
+typedef struct {
+    char login[96];
+    int id, rating, sponsor, counts[5], favorites, watched;
+} Profile;
 enum TokenFileResult { TOKEN_FILE_OK, TOKEN_FILE_MISSING, TOKEN_FILE_IO,
                        TOKEN_FILE_INVALID, TOKEN_FILE_PATH };
 void secret_clear(void *data, size_t size);
@@ -26,4 +33,6 @@ cJSON *api_json_parse(const char *body, size_t length);
 int api_code(const cJSON *root, int *code);
 int api_login_token(const cJSON *root, char token[TOKEN_CAPACITY]);
 int api_catalog(const cJSON *root, Catalog *catalog);
+int api_profile(const cJSON *root, Profile *profile);
+int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_next, int *total);
 #endif

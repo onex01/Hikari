@@ -7,6 +7,7 @@
 - [ARK](https://github.com/PSP-Archive/ARK-4) — прошивка и экспорт `sctrlKernelRand`.
 - [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) — TLS и проверка сертификатов.
 - [cJSON](https://github.com/DaveGamble/cJSON) — разбор ответов JSON, SDK-библиотека. См. [MIT](licenses/cJSON-MIT.txt).
+- [DejaVu Sans](https://dejavu-fonts.github.io/) и [FreeType](https://freetype.org/) — шрифт интерфейса и растеризация глифов. См. уведомления [DejaVu](licenses/DejaVu.txt) и [FreeType](licenses/FreeType.txt).
 - [Let's Encrypt / ISRG](https://letsencrypt.org/certificates/) — публичный корневой сертификат ISRG Root X1.
 - [Anixart](https://anixart-app.com/) и [AnixApi](https://github.com/Anixapp-Community/anixapi) — сервис каталога и справочник по маршрутам API.
 

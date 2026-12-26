@@ -83,8 +83,8 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
     return rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ? 0 : rc;
 }
 
-int https_api_request(const char *path, const char *form, HttpResponse *response,
-                      char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
+static int request_api(const char *path, const char *form, int search, HttpResponse *response,
+                       char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
 {
     *response = (HttpResponse){0};
 
@@ -151,12 +151,13 @@ int https_api_request(const char *path, const char *form, HttpResponse *response
     }
 
     phase = "HTTPS request write";
-    char content_headers[100] = "";
+    char content_headers[128] = "";
     size_t form_length = form != NULL ? strlen(form) : 0;
     if (form != NULL)
         snprintf(content_headers, sizeof(content_headers),
-                 "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %zu\r\n",
-                 form_length);
+                  "Content-Type: %s\r\nContent-Length: %zu\r\n%s",
+                  search ? "application/json" : "application/x-www-form-urlencoded", form_length,
+                  search ? "API-Version: v2\r\n" : "");
     int request_length = snprintf(request, sizeof(request),
         "%s %s HTTP/1.1\r\nHost: " API_HOST "\r\nAccept: application/json\r\n"
         "Accept-Encoding: identity\r\nUser-Agent: Hikari/0.1 (PSP)\r\n"
@@ -207,4 +208,16 @@ done:
     mbedtls_x509_crt_free(&ca);
     mbedtls_ctr_drbg_free(&drbg);
     return rc;
+}
+
+int https_api_request(const char *path, const char *form, HttpResponse *response,
+                      char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
+{
+    return request_api(path, form, 0, response, body, capacity, diagnostic, diagnostic_size);
+}
+
+int https_api_search(const char *path, const char *json, HttpResponse *response,
+                     char *body, size_t capacity, char *diagnostic, size_t diagnostic_size)
+{
+    return request_api(path, json, 1, response, body, capacity, diagnostic, diagnostic_size);
 }
