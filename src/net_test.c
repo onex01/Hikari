@@ -2,6 +2,7 @@
 #include "log.h"
 #include "psp_net.h"
 #include "api.h"
+#include "catalog_ui.h"
 #include "osk.h"
 
 #include <stdarg.h>
@@ -18,7 +19,7 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
-#define HIKARI_VERSION "0.3.1"
+#define HIKARI_VERSION "dev.1"
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -151,6 +152,11 @@ static int load_catalog(const char *executable, Catalog *catalog)
         if (file == TOKEN_FILE_OK) report("Token rejected or verification unavailable.");
         secret_clear(token, sizeof(token));
         authenticated = sign_in(token) == 0;
+        if (authenticated) {
+            int saved = token_file_save(executable, token);
+            if (saved == 0) report("Session token saved.");
+            else report("Could not save session token: %d (current session active)", saved);
+        }
     }
     if (!authenticated) { secret_clear(token, sizeof(token)); return -1; }
     report("Login verified.");
@@ -214,61 +220,6 @@ static int run_session(const char *executable, Catalog *catalog)
     return load_catalog(executable, catalog);
 }
 
-static void show_catalog(const Catalog *catalog, int log_status)
-{
-    size_t selected = 0;
-    int details = 0;
-    unsigned int previous = PSP_CTRL_CROSS | PSP_CTRL_CIRCLE;
-    for (;;) {
-        pspDebugScreenClear();
-        pspDebugScreenSetTextColor(0xffefcb78);
-        pspDebugScreenPrintf("HIKARI " HIKARI_VERSION "  /  %s\n\n", details ? "RELEASE" : "CATALOG");
-        pspDebugScreenSetTextColor(0xffffffff);
-        if (log_status < 0) pspDebugScreenPrintf("Log I/O error: 0x%08X\n\n", (unsigned int)log_status);
-        if (details) {
-            const Release *release = &catalog->items[selected];
-            pspDebugScreenPrintf("%.48s\n%s\n\nID: %d\nYear: %s\n", release->title,
-                                 release->title + strnlen(release->title, 48),
-                                 release->id, release->year[0] ? release->year : "--");
-            if (release->episodes_total > 0 || release->episodes_released > 0) {
-                if (release->episodes_total > 0)
-                    pspDebugScreenPrintf("Episodes: %d / %d\n", release->episodes_released, release->episodes_total);
-                else
-                    pspDebugScreenPrintf("Episodes released: %d\n", release->episodes_released);
-            }
-            pspDebugScreenPrintf("\nCircle: back\n");
-        } else {
-            if (!catalog->count) pspDebugScreenPrintf("No releases in supported arrays.\n");
-            for (size_t i = 0; i < catalog->count; ++i) {
-                const Release *release = &catalog->items[i];
-                pspDebugScreenSetTextColor(i == selected ? 0xffefcb78 : 0xffffffff);
-                pspDebugScreenPrintf("%c %10d  %.43s\n", i == selected ? '>' : ' ', release->id, release->title);
-            }
-            pspDebugScreenSetTextColor(0xffffffff);
-            pspDebugScreenPrintf("\nUp/Down: select   X: details   Circle: exit\n");
-        }
-
-        for (;;) {
-            SceCtrlData pad;
-            sceCtrlReadBufferPositive(&pad, 1);
-            unsigned int pressed = pad.Buttons & ~previous;
-            previous = pad.Buttons;
-            if (pressed & PSP_CTRL_CIRCLE) {
-                if (!details) return;
-                details = 0;
-                break;
-            }
-            if (!details && catalog->count) {
-                if (pressed & PSP_CTRL_CROSS) details = 1;
-                else if (pressed & PSP_CTRL_UP) selected = (selected + catalog->count - 1) % catalog->count;
-                else if (pressed & PSP_CTRL_DOWN) selected = (selected + 1) % catalog->count;
-                else continue;
-                break;
-            }
-        }
-    }
-}
-
 int main(int argc, char *argv[])
 {
     pspDebugScreenInit();
@@ -283,7 +234,7 @@ int main(int argc, char *argv[])
         report("Could not open hikari.log: 0x%08X", (unsigned int)log_status);
     hikari_log_sync();
     report("Preferred Wi-Fi profile: %d", HIKARI_WIFI_PROFILE);
-    Catalog catalog;
+    static Catalog catalog;
     int catalog_status = -1;
     const char *stage;
     int selected_profile;
@@ -303,7 +254,7 @@ int main(int argc, char *argv[])
     hikari_log("Network session finished");
     if (log_status == 0) log_status = hikari_log_close();
     if (catalog_status == 0) {
-        show_catalog(&catalog, log_status);
+        catalog_ui_run(&catalog, HIKARI_VERSION, log_status);
     } else {
         if (log_status < 0)
             pspDebugScreenPrintf("\nLog I/O error: 0x%08X\n", (unsigned int)log_status);

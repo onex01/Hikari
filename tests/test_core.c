@@ -104,6 +104,7 @@ static void json_tests(void)
     n += (size_t)sprintf(large + n, "]}");
     root = api_json_parse(large, n);
     assert(root && api_catalog(root, &catalog) == 0 && catalog.count == CATALOG_LIMIT);
+    assert(catalog.truncated && catalog.items[CATALOG_LIMIT - 1].id == CATALOG_LIMIT);
     cJSON_Delete(root);
     printf("Synthetic catalog: %zu bytes; bounded JSON peak: %zu bytes\n", n, api_json_peak());
     free(large);
@@ -114,11 +115,21 @@ static void file_tests(void)
     assert(mkdtemp(dir));
     char config[1024], path[1024], executable[1024], token[TOKEN_CAPACITY];
     snprintf(config, sizeof(config), "%s/config", dir);
-    assert(mkdir(config, 0700) == 0);
     snprintf(path, sizeof(path), "%s/config/token.txt", dir);
     snprintf(executable, sizeof(executable), "%s/EBOOT.PBP", dir);
     assert(token_file_read(executable, token) == TOKEN_FILE_MISSING);
     assert(token_file_read("EBOOT.PBP", token) == TOKEN_FILE_PATH);
+    assert(token_file_save(executable, "valid&token") == 0);
+    assert(token_file_read(executable, token) == TOKEN_FILE_OK && !strcmp(token, "valid&token"));
+    assert(token_file_save(executable, "replacement") == 0);
+    assert(token_file_save(executable, "bad token") < 0);
+    assert(token_file_read(executable, token) == TOKEN_FILE_OK && !strcmp(token, "replacement"));
+    char backup[1024];
+    snprintf(backup, sizeof(backup), "%s/config/token.txt.bak", dir);
+    assert(rename(path, backup) == 0);
+    assert(token_file_read(executable, token) == TOKEN_FILE_OK && !strcmp(token, "replacement"));
+    assert(token_file_save(executable, "restored") == 0);
+    assert(access(backup, F_OK) != 0);
     const char *cases[] = { "abc&=+%\r\n", "", "abc\ndef", "abc def", "abc\r\nextra" };
     for (size_t i = 0; i < 5; ++i) {
         FILE *f = fopen(path, "wb"); assert(f);
@@ -136,6 +147,7 @@ static void file_tests(void)
     unlink(path);
     assert(mkdir(path, 0700) == 0);
     assert(token_file_read(executable, token) == TOKEN_FILE_IO);
+    assert(token_file_save(executable, "valid") < 0);
     rmdir(path); rmdir(config); rmdir(dir);
 }
 int main(void)

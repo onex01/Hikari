@@ -1,7 +1,7 @@
 TARGET := hikari_net_test
 SOURCE_ROOT := ../../src
 CERTIFICATE := ../../assets/certs/isrg-root-x1.pem
-OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o
+OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o catalog_ui.o
 
 vpath %.c $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 vpath %.S $(SOURCE_ROOT)/net

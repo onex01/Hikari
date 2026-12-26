@@ -5,6 +5,8 @@ hikari.log
 
 # Local credentials
 token.txt
+token.txt.tmp
+token.txt.bak
 
 # Editor and OS files
 *~

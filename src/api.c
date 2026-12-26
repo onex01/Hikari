@@ -1,10 +1,13 @@
 #include "api.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 void secret_clear(void *data, size_t size)
 {
@@ -45,18 +48,30 @@ int token_valid(const char *token)
     return 1;
 }
 
+enum { TOKEN_PATH_CAPACITY = 1024 };
+
+static int token_path(const char *executable, const char *suffix, char path[TOKEN_PATH_CAPACITY])
+{
+    const char *slash = executable ? strrchr(executable, '/') : NULL;
+    if (!slash) return -EINVAL;
+    size_t dir = (size_t)(slash - executable) + 1;
+    if (dir + strlen(suffix) >= TOKEN_PATH_CAPACITY) return -ENAMETOOLONG;
+    memcpy(path, executable, dir);
+    strcpy(path + dir, suffix);
+    return 0;
+}
+
 int token_file_read(const char *executable, char token[TOKEN_CAPACITY])
 {
-    char path[1024], raw[TOKEN_CAPACITY + 2] = {0};
-    const char suffix[] = "config/token.txt";
+    char path[TOKEN_PATH_CAPACITY], raw[TOKEN_CAPACITY + 2] = {0};
     token[0] = '\0';
-    const char *slash = executable ? strrchr(executable, '/') : NULL;
-    if (!slash) return TOKEN_FILE_PATH; /* Never silently use an unrelated cwd. */
-    size_t dir = (size_t)(slash - executable) + 1;
-    if (dir > sizeof(path) - sizeof(suffix)) return TOKEN_FILE_PATH;
-    memcpy(path, executable, dir);
-    memcpy(path + dir, suffix, sizeof(suffix));
+    if (token_path(executable, "config/token.txt", path)) return TOKEN_FILE_PATH;
     FILE *file = fopen(path, "rb");
+    /* Recovery if a FAT replacement was interrupted between renames. */
+    if (!file && errno == ENOENT) {
+        if (token_path(executable, "config/token.txt.bak", path)) return TOKEN_FILE_PATH;
+        file = fopen(path, "rb");
+    }
     if (!file) return errno == ENOENT ? TOKEN_FILE_MISSING : TOKEN_FILE_IO;
     size_t n = fread(raw, 1, sizeof(raw), file);
     int failed = ferror(file);
@@ -76,6 +91,52 @@ int token_file_read(const char *executable, char token[TOKEN_CAPACITY])
     }
     secret_clear(raw, sizeof(raw));
     return result;
+}
+
+int token_file_save(const char *executable, const char *token)
+{
+    char dir[TOKEN_PATH_CAPACITY], path[TOKEN_PATH_CAPACITY];
+    char temp[TOKEN_PATH_CAPACITY], backup[TOKEN_PATH_CAPACITY];
+    if (!token_valid(token)) return -EINVAL;
+    int rc = token_path(executable, "config", dir);
+    if (rc) return rc;
+    if ((rc = token_path(executable, "config/token.txt", path)) ||
+        (rc = token_path(executable, "config/token.txt.tmp", temp)) ||
+        (rc = token_path(executable, "config/token.txt.bak", backup))) return rc;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -errno;
+
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -errno;
+    char line[TOKEN_CAPACITY];
+    size_t length = strlen(token);
+    memcpy(line, token, length);
+    line[length++] = '\n';
+    for (size_t offset = 0; offset < length;) {
+        ssize_t written = write(fd, line + offset, length - offset);
+        if (written <= 0) {
+            rc = written < 0 ? -errno : -EIO;
+            break;
+        }
+        offset += (size_t)written;
+    }
+    secret_clear(line, sizeof(line));
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc == 0 && rename(temp, path) != 0) {
+        rc = -errno;
+        struct stat info;
+        /* Some FAT implementations refuse to rename over an existing file. */
+        if (stat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+            (unlink(backup) == 0 || errno == ENOENT) && rename(path, backup) == 0) {
+            if (rename(temp, path) == 0) rc = 0;
+            else {
+                rc = -errno;
+                rename(backup, path);
+            }
+        }
+    }
+    if (rc != 0) unlink(temp);
+    else unlink(backup);
+    return rc;
 }
 
 typedef union { max_align_t align; size_t size; } Allocation;
@@ -176,7 +237,7 @@ int api_catalog(const cJSON *root, Catalog *catalog)
             int duplicate = 0;
             for (size_t i = 0; i < catalog->count; ++i)
                 if (catalog->items[i].id == id->valueint) duplicate = 1;
-            if (duplicate || catalog->count == CATALOG_LIMIT) continue;
+            if (duplicate) continue;
             int named = 0;
             const char *names[] = { "title_original", "title_alt", "title_ru" };
             for (size_t n = 0; n < 3; ++n) {
@@ -184,6 +245,10 @@ int api_catalog(const cJSON *root, Catalog *catalog)
                 if (cJSON_IsString(v) && v->valuestring[0]) named = 1;
             }
             if (!named) continue;
+            if (catalog->count == CATALOG_LIMIT) {
+                catalog->truncated = 1;
+                continue;
+            }
             Release *release = &catalog->items[catalog->count++];
             release->id = id->valueint;
             const char *title = ascii_title(item);
