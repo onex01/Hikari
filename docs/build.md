@@ -36,12 +36,47 @@ make -j4 PSPDEV=/path/to/pspdev WIFI_PROFILE=2
 | `settings.ini` | Язык интерфейса, постеры в списках (`list_posters`) и показ спойлеров |
 | `cache/artwork/` | До 96 записей с оригиналами JPEG; до 72 МиБ полезных данных |
 | `cache/tilefinch/` | Изолированная копия установленного плеера и временная страница выбранной серии |
-| `hikari.log` | Диагностика последнего запуска: сеть, этапы OSK, статусы HTTP/API и пик JSON-выделений |
+| `hikari.log` | Журнал запусков: сеть, этапы OSK, статусы HTTP/API и пик JSON-выделений |
+| `progress/` | Локальные отметки серий и время просмотра |
 
 После успешного входа через OSK приложение сохраняет токен и ID профиля при его наличии. Чтение
 и проверка токена выполняются при каждом запуске. Ошибка сохранения не
 закрывает активную сессию. Файлы `.tmp` и `.bak` используются при замене
 токена и исключены из Git. Пароли, токены и тела HTTP-ответов не журналируются.
+
+## Tilefinch и USB-отладка
+
+Для автоматического сохранения позиции используйте Tilefinch `62e2360`.
+Из корня чистой копии Tilefinch, задав `HIKARI` и `PSPDEV` абсолютными путями:
+
+```sh
+export PATH="$PSPDEV/bin:$PATH"
+git apply "$HIKARI/tools/tilefinch/hikari.patch"
+cp "$HIKARI/tools/tilefinch/hikari_progress.h" src/
+sh scripts/fetch-psp-transport-deps.sh
+cmake --preset psp -B build-preset-psp-validation -DTILEFINCH_PSP_VALIDATION_LOG=ON \
+  -DPSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE=6340000
+cmake --build build-preset-psp-validation -j8 --target psp-browser-script
+```
+
+Это экспериментальная сборка: секция `.text` на 5116 байт больше обычного
+лимита отладки Tilefinch. Скопируйте из каталога сборки `EBOOT.PBP`, `roots.pem`, `fonts/`, `tilefinch-wasm.prx`
+и `tilefinch-voice.prx` в `Hikari/cache/tilefinch/`. После копирования создайте
+там `hikari-player.txt`. Диагностика плеера пишется в `tilefinch-validation.txt`
+и может содержать URL потоков. Обычный выход из этой сборки возвращает в Hikari.
+
+Для USB-консоли запустите PSPLink из меню игр, выйдя из режима USB-накопителя.
+На ПК откройте два терминала из каталога сборки Hikari:
+
+```sh
+"$PSPDEV/bin/usbhostfs_pc" -n "$PWD"
+"$PSPDEV/bin/pspsh"
+```
+
+В `pspsh` доступны `ver`, `meminfo 2`, `thlist`, `modlist` и
+`ld ms0:/PSP/GAME/Hikari/hikari_net_test.prx`. Hikari дублирует журнал в stdout.
+При запуске через PSPLink путь к PRX должен вести в каталог Hikari, чтобы
+приложение нашло конфигурацию. Смена EBOOT через ARK может прервать USB-сессию.
 
 ## Проверки
 

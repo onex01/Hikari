@@ -38,7 +38,7 @@ int hikari_log_open(const char *executable)
     memcpy(path, executable, directory);
     memcpy(path + directory, filename, sizeof(filename));
 
-    log_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+    log_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0666);
     if (log_fd < 0) return log_fd;
     const char *colon = strchr(path, ':');
     if (colon && (size_t)(colon - path) + 1 < sizeof(log_device))
@@ -49,7 +49,6 @@ int hikari_log_open(const char *executable)
 
 void hikari_log(const char *format, ...)
 {
-    if (log_fd < 0) return;
     char line[384];
     uint64_t elapsed_ms = ((uint64_t)sceKernelGetSystemTimeWide() - started_us) / 1000;
     int prefix = snprintf(line, sizeof(line), "[%llu ms] ", (unsigned long long)elapsed_ms);
@@ -60,6 +59,9 @@ void hikari_log(const char *format, ...)
     if (written < 0) return;
     size_t length = strlen(line);
     line[length++] = '\n';
+    /* PSPLink redirects stdout to the USB console. */
+    sceIoWrite(sceKernelStdout(), line, length);
+    if (log_fd < 0) return;
     for (size_t offset = 0; offset < length;) {
         int rc = sceIoWrite(log_fd, line + offset, length - offset);
         if (rc <= 0) {

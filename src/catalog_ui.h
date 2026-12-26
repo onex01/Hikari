@@ -16,7 +16,7 @@ typedef struct {
     int (*profile)(const char *token, int id, Profile *result);
     int (*video_choices)(const char *token, Playback *video);
     int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
-    int (*video_launch)(const char *url);
+    int (*video_launch)(const char *url, const Playback *video);
 } CatalogActions;
 
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,

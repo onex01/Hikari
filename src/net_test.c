@@ -377,7 +377,7 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
         HttpResponse response;
         char diagnostic[128];
         int rc = https_libria_page(provider, &response, body, PAGE_LIMIT, diagnostic, sizeof(diagnostic));
-        hikari_log("Libria player page: transport %d, HTTP %d", rc, response.status);
+        hikari_log("Libria player page: transport %d, HTTP %d, bytes=%u", rc, response.status, (unsigned)response.length);
         if (!rc && response.status == 200) {
             body[response.length] = '\0';
             int resolved = playback_libria_url(body, video->episode, url);
@@ -391,9 +391,12 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
     return VIDEO_OK;
 }
 
-static int launch_video(const char *url)
+static int launch_video(const char *url, const Playback *video)
 {
-    return playback_launch_tilefinch(settings.executable, url, network_profile);
+    hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
+               video->release, video->episode, video->source, video->player,
+               (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
+    return playback_launch_tilefinch(settings.executable, url, network_profile, video, active_profile_id);
 }
 
 static int run_session(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)

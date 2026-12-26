@@ -4,6 +4,7 @@
 
 #include <pspkernel.h>
 #include <psploadexec_kernel.h>
+#include <mbedtls/sha256.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,14 +21,30 @@ static int regular_file(const char *path)
 static int active_slot(const char *root)
 {
     char path[112];
-    /* The launcher owns slot selection. For a single-slot install the only
-       executable is unambiguous; do not guess when both slots are populated. */
+    /* Tilefinch TFUSv1 journal: highest valid generation, active slot only. */
     int slots = 0;
     for (int i = 0; i < 2; ++i) {
         snprintf(path, sizeof(path), "%s/slot-%c/EBOOT.PBP", root, 'a' + i);
         if (regular_file(path)) slots |= 1 << i;
     }
-    return slots == 1 ? 'a' : slots == 2 ? 'b' : 0;
+    if (slots != 3) return slots == 1 ? 'a' : slots == 2 ? 'b' : 0;
+    unsigned char generation[8] = {0};
+    int active = 0;
+    for (int i = 0; i < 2; ++i) {
+        snprintf(path, sizeof(path), "%s/data/update-state.%d", root, i);
+        FILE *file = fopen(path, "rb");
+        if (!file) continue;
+        unsigned char state[174], hash[32];
+        int valid = fread(state, 1, sizeof(state), file) == sizeof(state) && fgetc(file) == EOF && !ferror(file);
+        fclose(file);
+        if (!valid || memcmp(state, "TFUSv1\0\0\0\1", 10) || state[18] < 1 || state[18] > 2 ||
+            mbedtls_sha256_ret(state, 142, hash, 0) || memcmp(hash, state + 142, sizeof(hash))) continue;
+        if (!active || memcmp(state + 10, generation, sizeof(generation)) > 0) {
+            memcpy(generation, state + 10, sizeof(generation));
+            active = 'a' + state[18] - 1;
+        }
+    }
+    return active;
 }
 
 static int write_file(const char *path, const void *contents, size_t size)
@@ -51,6 +68,10 @@ static void handoff_dir(const char *executable, char dir[128])
 static void clear_handoff(const char *dir)
 {
     char path[168];
+    snprintf(path, sizeof(path), "%s/episode.txt", dir);
+    remove(path);
+    snprintf(path, sizeof(path), "%s/boot.cfg", dir);
+    remove(path);
     snprintf(path, sizeof(path), "%s/offline/00000001.article.html", dir);
     remove(path);
     snprintf(path, sizeof(path), "%s/offline/library.bin", dir);
@@ -98,25 +119,80 @@ static int copy_player_file(const char *source, const char *destination)
     return -1;
 }
 
-int playback_launch_tilefinch(const char *executable, const char *url, int network_profile)
+static int episode_path(const char *executable, const Playback *video, int profile, int episode, char path[224])
+{
+    const char *slash = executable ? strrchr(executable, '/') : NULL;
+    if (!slash) return -1;
+    int length = snprintf(path, 224, "%.*s/progress/%d-%d-%d.txt", (int)(slash - executable), executable,
+                          profile, video->release, episode);
+    return length > 0 && length < 224 ? 0 : -1;
+}
+
+void playback_progress(const char *executable, Playback *video, int profile)
+{
+    for (int i = 0; i < video->count; ++i) {
+        VideoChoice *choice = &video->choices[i];
+        choice->seconds = 0;
+        choice->watched = 0;
+        char path[224], line[64];
+        if (episode_path(executable, video, profile, choice->id, path)) continue;
+        FILE *file = fopen(path, "r");
+        if (!file) continue;
+        while (fgets(line, sizeof(line), file)) {
+            unsigned seconds;
+            int watched, end;
+            if (sscanf(line, "%u %d%n", &seconds, &watched, &end) == 2 && line[end] == '\n' &&
+                seconds <= 86400 && (watched == 0 || watched == 1)) {
+                choice->seconds = seconds;
+                choice->watched = watched;
+            }
+        }
+        fclose(file);
+    }
+}
+
+int playback_toggle(const char *executable, Playback *video, int profile)
+{
+    VideoChoice *choice = &video->choices[video->selected];
+    char path[224];
+    if (episode_path(executable, video, profile, choice->id, path)) return -1;
+    char *slash = strrchr(path, '/');
+    *slash = 0;
+    sceIoMkdir(path, 0777);
+    *slash = '/';
+    FILE *file = fopen(path, "a");
+    if (!file) return -1;
+    int written = fprintf(file, "%u %d\n", choice->seconds, !choice->watched);
+    if (fclose(file) != 0 || written < 0) return -1;
+    choice->watched = !choice->watched;
+    return 0;
+}
+
+int playback_launch_tilefinch(const char *executable, const char *url, int network_profile,
+                              const Playback *video, int profile)
 {
     char html[TF_HTML_CAPACITY];
     unsigned char index[TF_INDEX_CAPACITY];
     size_t index_size;
-    int length = tilefinch_media_document(url, html, index, &index_size);
+    int direct = video->player == PLAYER_TILEFINCH;
+    int length = direct ? tilefinch_media_document(url, html, index, &index_size) : 0;
+    if (!playback_url_valid(url)) return VIDEO_SOURCE_ERROR;
     if (length < 0) return VIDEO_SOURCE_ERROR;
-    static const char *const roots[] = { "ms0:/PSP/GAME/TILEFINCH", "ef0:/PSP/GAME/TILEFINCH" };
-    const char *root = NULL;
-    int slot = 0;
-    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
-        slot = active_slot(roots[i]);
-        if (slot) { root = roots[i]; break; }
-    }
-    if (!root) return VIDEO_PLAYER_MISSING;
-
     char dir[128], eboot[168], path[168];
     handoff_dir(executable, dir);
     if (!*dir) return VIDEO_CONFIG_ERROR;
+    snprintf(eboot, sizeof(eboot), "%s/EBOOT.PBP", dir);
+    snprintf(path, sizeof(path), "%s/hikari-player.txt", dir);
+    int custom = regular_file(path) && regular_file(eboot);
+    static const char *const roots[] = { "ms0:/PSP/GAME/TILEFINCH", "ef0:/PSP/GAME/TILEFINCH" };
+    const char *root = NULL;
+    int slot = 0;
+    for (size_t i = 0; !custom && i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        slot = active_slot(roots[i]);
+        if (slot) { root = roots[i]; break; }
+    }
+    if (!custom && !root) return VIDEO_PLAYER_MISSING;
+
     snprintf(path, sizeof(path), "%.*s", (int)(strrchr(dir, '/') - dir), dir);
     sceIoMkdir(path, 0777);
     sceIoMkdir(dir, 0777);
@@ -134,23 +210,36 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
         "fonts/DejaVuSerif-Latin.ttf", "fonts/DejaVuSerif-Bold-Latin.ttf"
     };
     char original[168];
-    for (size_t i = 0; i < sizeof(assets) / sizeof(assets[0]); ++i) {
+    for (size_t i = 0; !custom && i < sizeof(assets) / sizeof(assets[0]); ++i) {
         snprintf(original, sizeof(original), "%s/slot-%c/%s", root, slot, assets[i]);
         snprintf(path, sizeof(path), "%s/%s", dir, assets[i]);
         if ((i < 2 || regular_file(original)) && copy_player_file(original, path) != 0) return VIDEO_CONFIG_ERROR;
     }
-    snprintf(eboot, sizeof(eboot), "%s/EBOOT.PBP", dir);
-
-    char config[128];
-    int config_length = snprintf(config, sizeof(config), "url=%s\nnetwork_profile=%d\n", TF_STARTUP_URL, network_profile);
+    char config[768];
+    int config_length = snprintf(config, sizeof(config), "url=%s\nnetwork_profile=%d\nexit_to=%s\n",
+                                 direct ? TF_STARTUP_URL : url, network_profile, executable);
+    if (config_length < 0 || (size_t)config_length >= sizeof(config)) return VIDEO_CONFIG_ERROR;
     snprintf(path, sizeof(path), "%s/boot.cfg", dir);
     if (write_file(path, config, (size_t)config_length) != 0) return VIDEO_CONFIG_ERROR;
-    snprintf(path, sizeof(path), "%s/offline/00000001.article.html", dir);
-    if (write_file(path, html, (size_t)length) != 0) return VIDEO_CONFIG_ERROR;
-    snprintf(path, sizeof(path), "%s/offline/library.bin", dir);
-    if (write_file(path, index, index_size) != 0) { clear_handoff(dir); return VIDEO_CONFIG_ERROR; }
+    if (direct) {
+        snprintf(path, sizeof(path), "%s/offline/00000001.article.html", dir);
+        if (write_file(path, html, (size_t)length) != 0) return VIDEO_CONFIG_ERROR;
+        snprintf(path, sizeof(path), "%s/offline/library.bin", dir);
+        if (write_file(path, index, index_size) != 0) { clear_handoff(dir); return VIDEO_CONFIG_ERROR; }
+        if (custom) {
+            char progress[224];
+            if (episode_path(executable, video, profile, video->episode, progress)) return VIDEO_CONFIG_ERROR;
+            char *slash = strrchr(progress, '/');
+            *slash = 0;
+            sceIoMkdir(progress, 0777);
+            *slash = '/';
+            int size = snprintf(config, sizeof(config), "%s\n%s\n", progress, url);
+            snprintf(path, sizeof(path), "%s/episode.txt", dir);
+            if (size < 0 || (size_t)size >= sizeof(config) || write_file(path, config, size)) return VIDEO_CONFIG_ERROR;
+        }
+    }
 
-    hikari_log("Video: launching isolated Tilefinch instance");
+    hikari_log("Video: launching Tilefinch (%s)", custom ? "Hikari player" : "installed slot");
     hikari_log_sync();
     SceKernelLoadExecVSHParam params = {
         .size = sizeof(params), .args = strlen(eboot) + 1,
@@ -158,6 +247,11 @@ int playback_launch_tilefinch(const char *executable, const char *url, int netwo
     };
     int rc = eboot[0] == 'e' ? sctrlKernelLoadExecVSHEf2(eboot, &params) : sctrlKernelLoadExecVSHMs2(eboot, &params);
     hikari_log("Video: Tilefinch handoff returned 0x%08X", (unsigned int)rc);
+    SceKernelLoadExecParam fallback = {
+        .size = sizeof(fallback), .args = strlen(eboot) + 1, .argp = eboot, .key = "game"
+    };
+    rc = sceKernelLoadExec(eboot, &fallback);
+    hikari_log("Video: standard loader returned 0x%08X", (unsigned int)rc);
     clear_handoff(dir);
     return VIDEO_LAUNCH_ERROR;
 }

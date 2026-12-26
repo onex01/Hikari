@@ -11,9 +11,6 @@
 #include <pspge.h>
 #include <pspkernel.h>
 #include <psppower.h>
-#include <psputility.h>
-#include <psputility_htmlviewer.h>
-#include <malloc.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
@@ -198,19 +195,19 @@ static void render_video(View *view)
         ui_font_text(25, 121, 420, 0, video->player == PLAYER_TILEFINCH ? accent : white,
                      TR("Tilefinch — внешний плеер (эксперимент)", "Tilefinch — external player (experimental)"));
         ui_font_text(25, 146, 420, 0, video->player == PLAYER_PROVIDER ? accent : white,
-                     TR("Страница источника — браузер PSP", "Provider page — PSP browser"));
+                     TR("Страница источника — Tilefinch", "Provider page — Tilefinch"));
         const char *message = "";
         switch (view->video_status) {
         case -1: message = TR("Открываем выбранный источник…", "Opening the selected source…"); break;
         case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
-        case VIDEO_PLAYER_MISSING: message = TR("В PSP/GAME/TILEFINCH нужен один установленный слот",
-                                                "PSP/GAME/TILEFINCH needs one installed slot"); break;
+        case VIDEO_PLAYER_MISSING: message = TR("Не найден активный слот Tilefinch",
+                                                "Active Tilefinch slot not found"); break;
         case VIDEO_CONFIG_ERROR: message = TR("Не удалось подготовить настройки Tilefinch", "Could not prepare Tilefinch configuration"); break;
         case VIDEO_LAUNCH_ERROR: message = TR("Не удалось запустить выбранный плеер", "Could not launch the selected player"); break;
         }
         ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
-            TR("Для HLS нужен подходящий декодер. Браузер PSP открывает страницу, но может не воспроизвести ролик.",
-               "HLS needs a compatible decoder. The PSP browser opens the page but may not play it."));
+            TR("В Tilefinch выберите видео и нажмите X. Позиция сохраняется для прямого потока.",
+               "Select the video in Tilefinch and press X. Progress is saved for direct streams."));
     } else if (view->video_status == LOADING) {
         ui_font_text(25, 125, 420, 0, white, TR("Загрузка…", "Loading…"));
     } else if (video->count <= 0) {
@@ -219,9 +216,21 @@ static void render_video(View *view)
                      TR("Нет доступных вариантов", "No options available"));
     } else {
         int first = video->selected / 5 * 5;
-        for (int i = first; i < first + 5 && i < video->count; ++i)
-            ui_font_text(25, 118 + (i - first) * 21, 420, 0,
-                         i == video->selected ? accent : white, video->choices[i].name);
+        for (int i = first; i < first + 5 && i < video->count; ++i) {
+            const VideoChoice *choice = &video->choices[i];
+            int y = 118 + (i - first) * 21;
+            unsigned color = i == video->selected ? accent : white;
+            ui_font_text(25, y, video->level == VIDEO_EPISODE ? 230 : 420, 0, color, choice->name);
+            if (video->level == VIDEO_EPISODE) {
+                char time[32];
+                snprintf(time, sizeof(time), "%02u:%02u", choice->seconds / 60, choice->seconds % 60);
+                ui_font_text(259, y, 133, 0, color, choice->watched ? TR("Просмотрено", "Watched") :
+                             choice->seconds ? TR("Начато", "Started") : TR("Не просмотрено", "Unwatched"));
+                if (choice->seconds) ui_font_text(395, y, 70, 0, color, time);
+            }
+        }
+        if (video->level == VIDEO_EPISODE && view->notice < 0)
+            ui_font_text(25, 224, 430, 0, accent, TR("Не удалось сохранить отметку", "Could not save status"));
     }
 }
 
@@ -348,6 +357,8 @@ static void render(View *view, const Profile *profile, const char *version, cons
         if (view->detail_tab == INFO) footer = TR("L/R: раздел  X: смотреть  △: в список  O: назад", "L/R: section  X: watch  △: add to list  O: back");
         if (view->detail_tab == GALLERY) footer = TR("L/R: раздел  X: полный экран  O: назад", "L/R: section  X: fullscreen  O: back");
         if (view->detail_tab == VIDEO) footer = TR("L/R: раздел  Вверх/вниз: выбор  X: далее  O: назад", "L/R: section  Up/down: select  X: next  O: back");
+        if (view->detail_tab == VIDEO && view->video.level == VIDEO_EPISODE)
+            footer = TR("□: просмотрено / нет  X: плеер  O: назад", "□: toggle watched  X: player  O: back");
         if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
             TR("□/△: страницы комментариев", "□/△: comment pages"));
     } else if (view->tab == OPTIONS) {
@@ -439,46 +450,6 @@ static void update_profile_counts(Profile *profile, const char *token, const Cat
     }
 }
 
-static int provider_browser(View *view, char url[VIDEO_URL_SIZE])
-{
-    const unsigned int memory_size = 3 * 1024 * 1024;
-    void *memory = memalign(64, memory_size);
-    if (!memory) return VIDEO_LAUNCH_ERROR;
-    memset(memory, 0, memory_size);
-    pspUtilityHtmlViewerParam params = {
-        .memaddr = memory, .memsize = memory_size, .initialurl = url, .numtabs = 1,
-        .interfacemode = PSP_UTILITY_HTMLVIEWER_INTERFACEMODE_FULL,
-        .cookiemode = PSP_UTILITY_HTMLVIEWER_COOKIEMODE_DISABLED,
-        .textsize = PSP_UTILITY_HTMLVIEWER_TEXTSIZE_NORMAL,
-        .displaymode = PSP_UTILITY_HTMLVIEWER_DISPLAYMODE_FIT,
-        .disconnectmode = PSP_UTILITY_HTMLVIEWER_DISCONNECTMODE_DISABLE
-    };
-    params.base.size = sizeof(params);
-    params.base.graphicsThread = 17;
-    params.base.accessThread = 19;
-    params.base.fontThread = 18;
-    params.base.soundThread = 16;
-    sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_LANGUAGE, &params.base.language);
-    sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_BUTTON_SWAP, &params.base.buttonSwap);
-    int rc = sceUtilityHtmlViewerInitStart(&params);
-    while (rc >= 0) {
-        sceGuStart(GU_DIRECT, display_list);
-        sceGuClearColor(0xff000000);
-        sceGuClear(GU_COLOR_BUFFER_BIT);
-        sceGuFinish();
-        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-        int status = sceUtilityHtmlViewerGetStatus();
-        if (status < 0) { rc = status; break; }
-        if (status == PSP_UTILITY_DIALOG_NONE || status == PSP_UTILITY_DIALOG_FINISHED) break;
-        if (status == PSP_UTILITY_DIALOG_VISIBLE) sceUtilityHtmlViewerUpdate(1);
-        if (status == PSP_UTILITY_DIALOG_QUIT) rc = sceUtilityHtmlViewerShutdownStart();
-        present(view);
-    }
-    hikari_log("Video: PSP browser result 0x%08X, peak memory %u bytes", (unsigned int)rc, params.memused);
-    free(memory);
-    return rc < 0 ? VIDEO_LAUNCH_ERROR : VIDEO_OK;
-}
-
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
                    const char *token, Settings *settings, const CatalogActions *actions)
 {
@@ -515,6 +486,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             artwork_request("", 0);
             render(&view, profile, version, items, count, *selected, page, source);
             view.video.count = actions->video_choices(token, &view.video);
+            if (view.video.level == VIDEO_EPISODE) playback_progress(settings->executable, &view.video, profile->id);
             view.video.selected = 0;
             view.video_status = LOADED;
         }
@@ -609,13 +581,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         render(&view, profile, version, items, count, *selected, page, source);
                         view.video_status = actions->video_url(token, video, url);
                         if (view.video_status == VIDEO_OK) {
-                            if (video->player == PLAYER_TILEFINCH) view.video_status = actions->video_launch(url);
-                            else view.video_status = provider_browser(&view, url);
+                            view.video_status = actions->video_launch(url, video);
                             previous = 0xffffffffu;
                         }
                         secret_clear(url, sizeof(url));
                     }
                 } else if (video->count > 0) {
+                    if (video->level == VIDEO_EPISODE && (pressed & PSP_CTRL_SQUARE))
+                        view.notice = playback_toggle(settings->executable, video, profile->id);
                     if (pressed & PSP_CTRL_UP) video->selected = (video->selected + video->count - 1) % video->count;
                     if (pressed & PSP_CTRL_DOWN) video->selected = (video->selected + 1) % video->count;
                     if (pressed & PSP_CTRL_CROSS) {
