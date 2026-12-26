@@ -46,7 +46,7 @@ Hikari — homebrew-клиент Anixart для Sony PlayStation Portable на C
 
 - [Локальная сборка, конфигурация и выпуск через GitHub Actions](docs/build.md)
 - [Архитектура, воспроизведение и домашний хаб](docs/architecture.md)
-- [Получение токена вне PSP](docs/token.md)
+- [Получить токен онлайн](https://onex01.github.io/Hikari/token/) · [Инструкция](docs/token.md)
 - [Благодарности](ACKNOWLEDGMENTS.md)
 
 Код Hikari распространяется по [лицензии MIT](LICENSE). Уведомления о

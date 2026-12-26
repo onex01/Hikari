@@ -204,8 +204,8 @@ static void json_tests(void)
 }
 static void file_tests(void)
 {
-    char dir[] = "/tmp/opencode/hikari-test-XXXXXX";
-    assert(mkdtemp(dir));
+    char dir[] = "hikari-test-XXXXXX";
+    if (!mkdtemp(dir)) { perror("token test directory"); exit(EXIT_FAILURE); }
     char config[1024], path[1024], executable[1024], token[TOKEN_CAPACITY];
     snprintf(config, sizeof(config), "%s/config", dir);
     snprintf(path, sizeof(path), "%s/config/token.txt", dir);
@@ -317,8 +317,8 @@ static void video_tests(void)
 
 static void hub_settings_tests(void)
 {
-    char folder[] = "/tmp/hikari-hubs-XXXXXX";
-    assert(mkdtemp(folder));
+    char folder[] = "hikari-hubs-XXXXXX";
+    if (!mkdtemp(folder)) { perror("hub test directory"); exit(EXIT_FAILURE); }
     char executable[128], path[128];
     snprintf(executable, sizeof(executable), "%s/EBOOT.PBP", folder);
     HubList saved = {0}, read;

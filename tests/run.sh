@@ -10,4 +10,8 @@ ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -g \
     tests/test_core.c src/api.c src/net/http_response.c src/playback_url.c src/native_hls.c src/native_ts.c src/native_avc.c src/home_hubs.c \
     "${CJSON_LIB:-/usr/lib/x86_64-linux-gnu/libcjson.so.1.7.18}" \
     -o build/host/test_core
-ASAN_OPTIONS=detect_leaks=1 build/host/test_core
+test_binary="$PWD/build/host/test_core"
+test_dir=$(mktemp -d "${TMPDIR:-/tmp}/hikari-tests.XXXXXX")
+trap 'rm -rf -- "$test_dir"' EXIT
+cd "$test_dir"
+ASAN_OPTIONS=detect_leaks=1 "$test_binary"
