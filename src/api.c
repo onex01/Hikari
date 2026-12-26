@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,7 +174,8 @@ int token_file_save(const char *executable, const char *token)
 }
 
 typedef union { max_align_t align; size_t size; } Allocation;
-static size_t json_used, json_peak;
+static size_t json_used;
+static atomic_size_t json_peak;
 static void *json_alloc(size_t size)
 {
     if (size > JSON_MEMORY_LIMIT - json_used ||
@@ -182,7 +184,8 @@ static void *json_alloc(size_t size)
     if (!p) return NULL;
     p->size = size;
     json_used += sizeof(*p) + size;
-    if (json_used > json_peak) json_peak = json_used;
+    if (json_used > atomic_load_explicit(&json_peak, memory_order_relaxed))
+        atomic_store_explicit(&json_peak, json_used, memory_order_relaxed);
     return p + 1;
 }
 static void json_free(void *data)
@@ -199,7 +202,7 @@ void api_json_init(void)
     cJSON_Hooks hooks = { json_alloc, json_free };
     cJSON_InitHooks(&hooks);
 }
-size_t api_json_peak(void) { return json_peak; }
+size_t api_json_peak(void) { return atomic_load_explicit(&json_peak, memory_order_relaxed); }
 cJSON *api_json_parse(const char *body, size_t length)
 {
     /* Caller supplies length+1 storage, with the last byte explicitly NUL. */

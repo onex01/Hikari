@@ -12,6 +12,7 @@ int https_api_request(ApiRequest kind, const char *path, const char *form, HttpR
 /* Release idle connections from the owner's event loop. */
 void https_api_maintain(void);
 void https_api_close(void);
+void https_api_interrupt_with(int (*interrupt)(void *), void *context);
 int https_image_request(const char *url, HttpResponse *response, char *body, size_t capacity,
                         char *diagnostic, size_t diagnostic_size);
 int https_libria_page(const char *url, HttpResponse *response, char *body, size_t capacity,

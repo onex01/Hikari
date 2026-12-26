@@ -13,6 +13,7 @@
 #include <pspge.h>
 #include <pspkernel.h>
 #include <psppower.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
@@ -54,6 +55,21 @@ typedef struct {
     Page library, search, more;
     char query[256];
 } View;
+
+enum { FETCH_PAGE, FETCH_DETAILS, FETCH_COUNTS };
+typedef struct {
+    SceUID thread;
+    atomic_int cancelled, done;
+    const CatalogActions *actions;
+    const char *token;
+    int kind, tab, release, number, next, total, status;
+    enum LibraryList list;
+    char query[256];
+    Profile profile;
+    union { Catalog page; ReleaseDetails details; } data;
+} CatalogFetch;
+
+static CatalogFetch fetch = { .thread = -1 };
 
 #define TR(ru, en) ui_string(view->settings, (ru), (en))
 
@@ -465,18 +481,80 @@ static void render(View *view, const Profile *profile, const char *version, cons
     present(view);
 }
 
-static void update_profile_counts(Profile *profile, const char *token, const CatalogActions *actions)
+static int fetch_cancelled(void *context)
 {
-    if (profile->id > 0) actions->profile(token, profile->id, profile);
-    for (int i = 0; i <= FAVORITES; ++i) {
-        int *count = i == FAVORITES ? &profile->favorites : &profile->counts[i];
-        if (*count >= 0) continue;
-        int next, total;
-        if (actions->page(token, (enum LibraryList)i, 0, NULL, &more_results, &next, &total) == 0) {
-            if (total >= 0) *count = total;
-            else if (!next) *count = (int)more_results.count;
+    CatalogFetch *job = context;
+    return atomic_load(&job->cancelled);
+}
+
+static int fetch_catalog(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    /* The worker owns the API and JSON parser until the UI joins it. */
+    https_api_interrupt_with(fetch_cancelled, &fetch);
+    if (fetch.kind == FETCH_PAGE) {
+        fetch.status = fetch.actions->page(fetch.token, fetch.list, fetch.number, fetch.query,
+                                           &fetch.data.page, &fetch.next, &fetch.total);
+    } else if (fetch.kind == FETCH_DETAILS) {
+        fetch.status = fetch.actions->details(fetch.token, fetch.release, &fetch.data.details);
+    } else {
+        Profile *profile = &fetch.profile;
+        if (profile->id > 0 && !fetch_cancelled(&fetch)) fetch.actions->profile(fetch.token, profile->id, profile);
+        for (int i = 0; i <= FAVORITES && !fetch_cancelled(&fetch); ++i) {
+            int *count = i == FAVORITES ? &profile->favorites : &profile->counts[i];
+            if (*count >= 0) continue;
+            int next, total;
+            if (fetch.actions->page(fetch.token, (enum LibraryList)i, 0, NULL, &fetch.data.page, &next, &total) == 0) {
+                if (total >= 0) *count = total;
+                else if (!next) *count = (int)fetch.data.page.count;
+            }
         }
     }
+    https_api_interrupt_with(NULL, NULL);
+    atomic_store(&fetch.done, 1);
+    return 0;
+}
+
+static void finish_fetch(void)
+{
+    if (fetch.thread < 0) return;
+    sceKernelWaitThreadEnd(fetch.thread, NULL);
+    sceKernelDeleteThread(fetch.thread);
+    fetch.thread = -1;
+    fetch.token = NULL;
+    secret_clear(&fetch.data, sizeof(fetch.data));
+    secret_clear(&fetch.profile, sizeof(fetch.profile));
+    secret_clear(fetch.query, sizeof(fetch.query));
+}
+
+static int start_fetch(int kind, const View *view, const Profile *profile, enum LibraryList list, int number,
+                       const CatalogActions *actions, const char *token)
+{
+    atomic_store(&fetch.cancelled, 0);
+    atomic_store(&fetch.done, 0);
+    fetch.kind = kind;
+    fetch.tab = view->tab;
+    fetch.list = list;
+    fetch.number = number;
+    fetch.release = view->video.release;
+    fetch.profile = *profile;
+    fetch.next = 0;
+    fetch.total = -1;
+    snprintf(fetch.query, sizeof(fetch.query), "%s", view->query);
+    fetch.actions = actions;
+    fetch.token = token;
+    fetch.thread = sceKernelCreateThread("Hikari catalog", fetch_catalog, 0x30, 64 * 1024,
+                                         PSP_THREAD_ATTR_USER, NULL);
+    if (fetch.thread >= 0) {
+        if (sceKernelStartThread(fetch.thread, 0, NULL) >= 0) return 0;
+        sceKernelDeleteThread(fetch.thread);
+        fetch.thread = -1;
+    }
+    fetch.token = NULL;
+    secret_clear(fetch.query, sizeof(fetch.query));
+    secret_clear(&fetch.profile, sizeof(fetch.profile));
+    return -1;
 }
 
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
@@ -498,28 +576,64 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         Catalog *remote = view.tab == LIBRARY ? &library : view.tab == FIND ? &search_results : &more_results;
         size_t *selected = page ? &page->selected : &view.selected;
         if (view.tab == LIBRARY && page->status == IDLE) page->status = LOADING;
-        if (page && page->status == LOADING) {
-            render(&view, profile, version, items, 0, 0, page, remote);
-            enum LibraryList list = view.tab == FIND ? SEARCH : view.tab == LIBRARY ? (enum LibraryList)view.list :
-                view.shelf == 1 ? MORE_RECOMMENDED : view.shelf == 2 ? MORE_WATCHING : MORE_RELEASES;
-            page->status = actions->page(token, list, page->page, view.query, remote, &page->next,
-                                         &page->total) == 0 ? LOADED : FAILED;
-            if (page->status == LOADED && view.tab == LIBRARY && page->total >= 0) {
-                if (view.list < FAVORITES) profile->counts[view.list] = page->total;
-                if (view.list == FAVORITES) profile->favorites = page->total;
+        enum LibraryList list = view.tab == FIND ? SEARCH : view.tab == LIBRARY ? (enum LibraryList)view.list :
+            view.shelf == 1 ? MORE_RECOMMENDED : view.shelf == 2 ? MORE_WATCHING : MORE_RELEASES;
+        if (fetch.thread >= 0) {
+            int current = fetch.tab == view.tab;
+            if (fetch.kind == FETCH_PAGE)
+                current = current && page && page->status == LOADING && fetch.list == list &&
+                          fetch.number == page->page && !strcmp(fetch.query, view.query);
+            else if (fetch.kind == FETCH_DETAILS)
+                current = current && view.details && fetch.release == view.video.release;
+            if (!current) atomic_store(&fetch.cancelled, 1);
+            if (atomic_load(&fetch.done)) {
+                if (!fetch_cancelled(&fetch)) {
+                    if (fetch.kind == FETCH_PAGE) {
+                        page->status = fetch.status == 0 ? LOADED : FAILED;
+                        if (page->status == LOADED) *remote = fetch.data.page;
+                        page->next = fetch.next;
+                        page->total = fetch.total;
+                        if (page->status == LOADED && view.tab == LIBRARY && page->total >= 0) {
+                            if (view.list < FAVORITES) profile->counts[view.list] = page->total;
+                            if (view.list == FAVORITES) profile->favorites = page->total;
+                        }
+                    } else if (fetch.kind == FETCH_DETAILS) {
+                        view.release = fetch.data.details;
+                        view.detail_status = fetch.status == 0 ? LOADED : FAILED;
+                        view.bookmark = view.release.list_status <= 5 ? view.release.list_status : 0;
+                    } else *profile = fetch.profile;
+                } else if (fetch.kind == FETCH_COUNTS) stats_requested = 0;
+                finish_fetch();
+            }
+        }
+        if (fetch.thread < 0) {
+            if (page && page->status == LOADING) {
+                if (start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
+            } else if (view.details && view.detail_status == LOADING) {
+                if (start_fetch(FETCH_DETAILS, &view, profile, list, 0, actions, token)) view.detail_status = FAILED;
+            } else if (view.tab == ACCOUNT && !stats_requested) {
+                stats_requested = 1;
+                if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0)
+                    start_fetch(FETCH_COUNTS, &view, profile, list, 0, actions, token);
             }
         }
         const Catalog *source = page ? remote : catalog;
         size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
-        if (view.details && view.detail_tab == VIDEO && view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
+        if (fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
+            view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
             artwork_request("", 0);
             render(&view, profile, version, items, count, *selected, page, source);
             view.video.count = actions->video_choices(token, &view.video);
             if (view.video.level == VIDEO_EPISODE) playback_progress(settings->executable, &view.video, profile->id);
             view.video.selected = 0;
             view.video_status = LOADED;
+        }
+        if (fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
+            render(&view, profile, version, items, count, *selected, page, source);
+            view.comment_count = actions->comments(token, view.video.release, view.comment_page,
+                view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
         }
         const char *image = "";
         if (count) {
@@ -531,30 +645,23 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         artwork_request(image, view.details && view.detail_tab == GALLERY && *image);
         artwork_poll();
         render(&view, profile, version, items, count, *selected, page, source);
-        if (view.tab == ACCOUNT && !stats_requested) {
-            stats_requested = 1;
-            if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0) {
-                view.more = (Page){0};
-                update_profile_counts(profile, token, actions);
-                render(&view, profile, version, items, count, *selected, page, source);
-            }
-        }
-
         unsigned int pressed = 0, idle_frames = 0;
         while (!pressed) {
             SceCtrlData pad;
             if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
             if (++network_frames >= 60) {
                 network_frames = 0;
-                https_api_maintain();
+                if (fetch.thread < 0) https_api_maintain();
             }
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
+            if (!pressed && fetch.thread >= 0 && atomic_load(&fetch.done)) break;
             if (!pressed && (artwork_poll() || (view.debug && ++idle_frames >= 20))) {
                 idle_frames = 0;
                 render(&view, profile, version, items, count, *selected, page, source);
             }
         }
+        if (!pressed) continue;
         if (view.show_hubs) {
             if (pressed & PSP_CTRL_CIRCLE) {
                 view.show_hubs = 0;
@@ -669,18 +776,17 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 if (view.tab == LIBRARY && view.bookmark_changed) view.library = (Page){ .status = LOADING };
             }
             else if (view.tab == DISCOVER && view.more.status) view.more = (Page){0};
+            else if ((view.tab == LIBRARY || view.tab == FIND) && page->status == LOADING) {
+                view.tab = DISCOVER;
+                view.notice = 0;
+            }
             else if (view.tab == OPTIONS) { view.tab = settings_from; view.notice = 0; }
         } else if (view.details) {
             if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT | PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
                 int forward = !!(pressed & (PSP_CTRL_RIGHT | PSP_CTRL_RTRIGGER));
                 view.detail_tab = (view.detail_tab + (forward ? 1 : DETAIL_TABS - 1)) % DETAIL_TABS;
                 view.notice = 0;
-                if (view.detail_tab == COMMENTS && view.comment_count == -2) {
-                    render(&view, profile, version, items, count, *selected, page, source);
-                    view.comment_count = actions->comments(token, items[*selected]->id, view.comment_page,
-                        view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
-                }
-            } else if ((pressed & PSP_CTRL_TRIANGLE) && view.detail_tab == INFO) {
+            } else if ((pressed & PSP_CTRL_TRIANGLE) && view.detail_tab == INFO && view.detail_status != LOADING) {
                 view.detail_tab = BOOKMARK;
             } else if ((pressed & PSP_CTRL_CROSS) && view.detail_tab == INFO) {
                 view.detail_tab = VIDEO;
@@ -690,7 +796,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
                         video->player = (video->player + 1) % PLAYER_COUNT;
                         view.video_status = VIDEO_OK;
-                    } else if (pressed & PSP_CTRL_CROSS) {
+                    } else if (fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
                         char url[VIDEO_URL_SIZE];
                         view.video_status = -1;
                         render(&view, profile, version, items, count, *selected, page, source);
@@ -720,10 +826,10 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         view.video_status = video->level == VIDEO_PLAYER ? VIDEO_OK : LOADING;
                     }
                 } else if (video->count < 0 && (pressed & PSP_CTRL_CROSS)) view.video_status = LOADING;
-            } else if (view.detail_tab == BOOKMARK) {
+            } else if (view.detail_tab == BOOKMARK && view.detail_status != LOADING) {
                 if (pressed & PSP_CTRL_UP) view.bookmark = (view.bookmark + 5) % 6;
                 if (pressed & PSP_CTRL_DOWN) view.bookmark = (view.bookmark + 1) % 6;
-                if (pressed & PSP_CTRL_CROSS) {
+                if (fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
                     int old_status = view.detail_status == LOADED || view.bookmark_changed ? view.release.list_status :
                         view.tab == LIBRARY && view.list < FAVORITES ? view.list + 1 : -1;
                     view.notice = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark) == 0 ? 1 : -1;
@@ -753,9 +859,6 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         ++view.comment_page;
                     else if ((pressed & PSP_CTRL_SQUARE) && view.comment_page > 0) --view.comment_page;
                     view.comment_count = -2;
-                    render(&view, profile, version, items, count, *selected, page, source);
-                    view.comment_count = actions->comments(token, items[*selected]->id, view.comment_page,
-                        view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
                     view.comment = 0;
                     view.reveal = 0;
                 } else if (view.comment_count > 0) {
@@ -797,15 +900,17 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             if (pressed & PSP_CTRL_CROSS) view.tab = LIBRARY;
             if (pressed & PSP_CTRL_SELECT) {
                 char id_text[16];
+                atomic_store(&fetch.cancelled, 1);
                 sceGuTerm();
                 if (osk_input(ui_string(settings, "ID профиля Anixart", "Anixart profile ID"), id_text, sizeof(id_text)) == 0) {
                     char *end;
                     long id = strtol(id_text, &end, 10);
+                    finish_fetch();
                     if (end != id_text && !*end && id > 0 && id <= INT_MAX && actions->profile(token, (int)id, profile) == 0) {
                         profile_id_save(settings->executable, token, profile->id);
                         view.library = (Page){0};
                         view.more = (Page){0};
-                        update_profile_counts(profile, token, actions);
+                        stats_requested = 0;
                         view.notice = 1;
                     } else view.notice = -1;
                 }
@@ -813,10 +918,10 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 previous = 0xffffffffu;
             }
             if (pressed & PSP_CTRL_TRIANGLE) {
-                view.more = (Page){0};
+                atomic_store(&fetch.cancelled, 1);
                 profile->favorites = -1;
                 for (int i = 0; i < 5; ++i) profile->counts[i] = -1;
-                update_profile_counts(profile, token, actions);
+                stats_requested = 0;
             }
         } else if (view.tab == FIND && ((pressed & PSP_CTRL_SELECT) ||
                    ((pressed & PSP_CTRL_CROSS) && page->status == IDLE))) {
@@ -867,14 +972,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 view.video_status = LOADING;
                 view.release = (ReleaseDetails){0};
                 view.detail_status = LOADING;
-                render(&view, profile, version, items, count, *selected, page, source);
-                view.detail_status = actions->details(token, items[*selected]->id, &view.release) == 0 ? LOADED : FAILED;
-                view.bookmark = view.release.list_status <= 5 ? view.release.list_status : 0;
+                view.bookmark = 0;
             }
             else if (pressed & PSP_CTRL_UP) *selected = (*selected + count - 1) % count;
             else if (pressed & PSP_CTRL_DOWN) *selected = (*selected + 1) % count;
         }
     }
+    atomic_store(&fetch.cancelled, 1);
+    finish_fetch();
     sceGuTerm();
     if (result == UI_LOGOUT) {
         secret_clear(&view, sizeof(view));

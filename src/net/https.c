@@ -197,6 +197,13 @@ void https_api_close(void)
     api_requests = 0;
 }
 
+void https_api_interrupt_with(int (*interrupt)(void *), void *context)
+{
+    api_session.connection.interrupt = interrupt;
+    api_session.connection.interrupt_context = context;
+    atomic_store(&api_session.connection.cancelled, 0);
+}
+
 void https_api_maintain(void)
 {
     if (api_session.connection.fd < 0) return;
@@ -364,6 +371,11 @@ static int request_https(const char *host, const char *path, const char *form, i
     int timeout = api ? HTTP_TIMEOUT_US : ASSET_TIMEOUT_US;
     int rc;
     for (;;) {
+        if (interrupted(connection)) {
+            snprintf(diagnostic, diagnostic_size, "HTTPS request cancelled");
+            rc = -ECANCELED;
+            break;
+        }
         if (connection->fd < 0) {
             rc = connect_tls(session, host, api ? TLS_TIMEOUT_US : ASSET_TIMEOUT_US,
                              diagnostic, diagnostic_size);
@@ -372,14 +384,15 @@ static int request_https(const char *host, const char *path, const char *form, i
         }
         connection->peer_eof = 0;
         connection->deadline_us = sceKernelGetSystemTimeWide() + timeout;
-        rc = write_request(connection, request, request_length);
+        rc = interrupted(connection) ? MBEDTLS_ERR_NET_POLL_FAILED :
+             write_request(connection, request, request_length);
         const char *message = NULL;
         if (!rc) {
             phase = "HTTPS response read";
             connection->deadline_us = sceKernelGetSystemTimeWide() + timeout;
             message = http_read_response(read_https, connection, response, body, capacity, &rc);
         }
-        if (reused && !retried && kind == API_READ && !form && !response->status &&
+        if (reused && !retried && kind == API_READ && !form && !response->status && !interrupted(connection) &&
             (rc < 0 || connection->peer_eof)) {
             https_api_close();
             retried = 1;
