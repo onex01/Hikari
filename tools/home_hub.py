@@ -92,24 +92,40 @@ def resolve_kodik(source):
             raise ValueError("Kodik response exceeded its limit")
         return data.decode("utf-8", errors="replace")
 
-    origin = f"https://{url.netloc}"
     official = "https://kodikplayer.com"
-    try:
-        page = text(source, 256 * 1024, "player page")
-    except (URLError, ValueError):
-        if origin == official:
-            raise
-        origin = official
-        page = text(official + url.path + ("?" + url.query if url.query else ""), 256 * 1024, "player page")
-    fields = dict(re.findall(r"\b\w+\.(hash|id|type)\s*=\s*'([A-Za-z0-9_-]{1,128})'\s*;", page))
-    if fields.keys() != {"hash", "id", "type"}:
-        raise ValueError("Kodik embed metadata not found")
+    target_path = url.path + ("?" + url.query if url.query else "")
+    hosts = dict.fromkeys((url.netloc, "kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc"))
+    failures = []
+    for host in hosts:
+        origin = f"https://{host}"
+        try:
+            page = text(origin + target_path, 256 * 1024, "player page")
+        except URLError:
+            failures.append(f"{host}: network error")
+            continue
+        except ValueError as error:
+            failures.append(f"{host}: {error}")
+            continue
+        matches = re.findall(r"\b\w+\.(hash|id|type)\s*=\s*(['\"])([A-Za-z0-9_-]{1,128})\2\s*;", page)
+        fields = {name: value for name, _, value in matches}
+        if fields.keys() == {"hash", "id", "type"}:
+            break
+        failures.append(f"{host}: embed metadata not found")
+    else:
+        raise ValueError("Kodik player unavailable (" + "; ".join(failures) + ")")
     script = re.search(r'src="(/assets/js/app\.player_single\.[A-Za-z0-9_.-]+\.js)"', page)
     endpoint = "/ftor"
     if script:
-        encoded = re.search(r'url\s*:\s*atob\("([A-Za-z0-9+/=]{1,128})"\)', text(origin + script[1], 512 * 1024, "player script"))
+        try:
+            script_text = text(origin + script[1], 512 * 1024, "player script")
+        except (URLError, ValueError):
+            script_text = ""
+        encoded = re.search(r'''url\s*:\s*atob\(['"]([A-Za-z0-9+/=]{1,128})['"]\)''', script_text)
         if encoded:
-            endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
+            try:
+                endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
+            except (binascii.Error, UnicodeError):
+                raise ValueError("Kodik endpoint metadata is invalid") from None
     if not re.fullmatch(r"/[A-Za-z0-9_-]{1,48}", endpoint):
         raise ValueError("Kodik endpoint is invalid")
     query = "?" + urlencode(fields)

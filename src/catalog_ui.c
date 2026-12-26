@@ -662,6 +662,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     uint64_t retry_wifi_at = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
     int history_release = 0, history_source = 0, history_episode = 0;
+    uint64_t retry_history_at = 0;
     init_display(&view);
     for (;;) {
         if (power_state_network_changed() ||
@@ -674,12 +675,15 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             artwork_start(settings->executable);
             stats_requested = 0;
         }
-        if (history_release && !retry_wifi_at && !power_state_network_changed()) {
-            if (actions->record_history(token, history_release, history_source, history_episode) == 0) {
+        if (history_release && !retry_wifi_at && !power_state_network_changed() &&
+            fetch.thread < 0 && sceKernelGetSystemTimeWide() >= retry_history_at) {
+            int rc = actions->record_history(token, history_release, history_source, history_episode);
+            if (rc == 0) {
                 clear_catalog_cache();
                 if (view.list == HISTORY && !view.details) view.library = (Page){0};
             }
-            if (!power_state_network_changed()) history_release = 0;
+            if (rc >= 0) history_release = 0;
+            else retry_history_at = sceKernelGetSystemTimeWide() + 15000000;
         }
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
                      view.tab == DISCOVER && view.more.status ? &view.more : NULL;
@@ -925,12 +929,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                                 history_release = video->release;
                                 history_source = video->source;
                                 history_episode = video->episode;
+                                retry_history_at = 0;
                                 if (view.tab == LIBRARY && view.list == HISTORY) view.history_changed = 1;
                             }
                             playback_progress(settings->executable, video, profile->id);
                             sceGuTerm();
                             init_display(&view);
                             previous = 0xffffffffu;
+                            render(&view, profile, version, items, count, *selected, page, source);
                             power_state_end_video();
                             if (!power_state_network_changed()) artwork_start(settings->executable);
                         }

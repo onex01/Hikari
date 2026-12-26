@@ -455,9 +455,9 @@ static int record_history(const char *token, int release, int source, int episod
     snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
     cJSON *root = authenticated_request("Record history", route, token, NULL, 1, API_FORM);
     int code;
-    int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
+    int parsed = api_code(root, &code);
     cJSON_Delete(root);
-    return rc;
+    return parsed ? -1 : code;
 }
 
 static int restore_wifi(void)
