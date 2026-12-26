@@ -910,11 +910,12 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         if (view.video_status == VIDEO_OK) {
                             artwork_stop();
                             view.video_status = actions->video_launch(url, video);
-                            artwork_start(settings->executable);
                             playback_progress(settings->executable, video, profile->id);
                             sceGuTerm();
                             init_display(&view);
                             previous = 0xffffffffu;
+                            power_state_end_video();
+                            if (!power_state_network_changed()) artwork_start(settings->executable);
                         }
                         secret_clear(url, sizeof(url));
                     }

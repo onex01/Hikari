@@ -12,7 +12,7 @@ static int power_event(int count, int flags, void *context)
 {
     (void)count;
     (void)context;
-    if (flags & PSP_POWER_CB_RESUME_COMPLETE)
+    if (flags & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE))
         atomic_fetch_add(&network_generation, 1);
     if ((flags & (PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) &&
         atomic_load(&watching)) atomic_store(&stop_video, 1);
@@ -43,9 +43,13 @@ int power_state_begin_video(void)
 
 void power_state_end_video(void)
 {
-    atomic_store(&watching, 0);
+    if (!atomic_exchange(&watching, 0)) return;
+    int suspended = atomic_load(&stop_video);
+    if (suspended) atomic_fetch_add(&network_generation, 1);
     atomic_store(&stop_video, 0);
     scePowerUnlock(0);
+    /* Give the latched suspend request time to run before reopening network modules. */
+    if (suspended) sceKernelDelayThread(250000);
 }
 
 int power_state_video_interrupted(void)

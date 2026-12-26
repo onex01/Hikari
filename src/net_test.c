@@ -446,13 +446,13 @@ static int launch_video(const char *url, const Playback *video)
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
     int result = playback_launch_native(settings.executable, url, video, active_profile_id);
     hikari_log_sync();
-    power_state_end_video();
     return result;
 }
 
 static int restore_wifi(void)
 {
     https_api_close();
+    report("Wi-Fi restore: restarting network");
     if (wifi_active) psp_net_stop();
     const char *stage;
     power_state_acknowledge_network();
