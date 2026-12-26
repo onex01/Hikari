@@ -2,6 +2,7 @@
 #define HIKARI_CATALOG_UI_H
 
 #include "api.h"
+#include "history_queue.h"
 #include "playback.h"
 #include "settings.h"
 
@@ -18,7 +19,7 @@ typedef struct {
     int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
     int (*video_launch)(const char *url, const Playback *video, int *started);
     int (*restore_wifi)(void);
-    int (*record_history)(const char *token, int release, int source, int episode);
+    HistoryResult (*record_history)(const char *token, int release, int source, int episode);
 } CatalogActions;
 
 enum { UI_LOGOUT = 1 };

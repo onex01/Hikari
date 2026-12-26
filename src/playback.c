@@ -75,12 +75,15 @@ int playback_launch_native(const char *executable, const char *url, const Playba
     PlaybackResult result = {0};
     unsigned start = choice->watched ? 0 : choice->seconds;
     int rc = embed ? NATIVE_NEEDS_HUB : native_play(url, start, NULL, &result);
+    PlaybackResult played = result;
     int via_hub = rc == NATIVE_NEEDS_HUB;
+    int status = rc ? VIDEO_LAUNCH_ERROR : VIDEO_OK;
     if (via_hub) {
         HubList hubs;
+        status = embed ? VIDEO_PROVIDER_PAGE : VIDEO_HUB_REQUIRED;
         if (home_hubs_load(executable, &hubs) || !hubs.count) {
             secret_clear(&hubs, sizeof(hubs));
-            return embed ? VIDEO_PROVIDER_PAGE : VIDEO_HUB_REQUIRED;
+            goto save;
         }
         if (result.frames) start = result.position;
         rc = -1;
@@ -94,12 +97,15 @@ int playback_launch_native(const char *executable, const char *url, const Playba
             result = (PlaybackResult){0};
             hikari_log("Video route: home hub %d", i + 1);
             rc = native_play(url, start, &hub, &result);
+            if (result.frames) played = result;
             if (!rc || result.frames) break;
         }
         secret_clear(&hubs, sizeof(hubs));
+        status = rc ? VIDEO_HUB_ERROR : VIDEO_OK;
     }
-    *started = result.frames > 0;
-    if (profile > 0 && *started && save_progress(executable, video, profile, choice, result.position,
-                                      choice->watched || result.completed)) return VIDEO_CONFIG_ERROR;
-    return rc ? (via_hub ? VIDEO_HUB_ERROR : VIDEO_LAUNCH_ERROR) : VIDEO_OK;
+save:
+    *started = played.frames > 0;
+    if (profile > 0 && *started && save_progress(executable, video, profile, choice, played.position,
+                                       choice->watched || played.completed)) return VIDEO_CONFIG_ERROR;
+    return status;
 }

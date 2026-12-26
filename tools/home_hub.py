@@ -35,6 +35,10 @@ JOB_CANCEL = re.compile(r"/jobs/([0-9a-f]{32})/cancel\Z")
 VIEWER_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_BYTES = 256 * 1024 * 1024
 JOB_TIMEOUT = 570
+KODIK_RESOLVE_TIMEOUT = 45
+KODIK_REQUEST_TIMEOUT = 5
+KODIK_START_TIMEOUT = 15
+KODIK_REQUEST_SLOTS = threading.BoundedSemaphore(8)
 VERSION = (Path(__file__).with_name("VERSION") if getattr(sys, "frozen", False) else
            Path(__file__).resolve().parent.parent / "VERSION")
 
@@ -69,77 +73,158 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def resolve_kodik(source):
-    url = urlsplit(source)
-    if url.netloc not in KODIK_HOSTS:
-        return source
-    if getattr(sys, "frozen", False) or hasattr(sys, "getandroidapilevel"):
-        import certifi
+class KodikStopped(Exception):
+    pass
 
-        context = ssl.create_default_context(cafile=certifi.where())
-    else:
-        context = ssl.create_default_context()
-    opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
 
-    def text(target, limit, stage):
-        try:
-            with opener.open(Request(target, headers={"User-Agent": "Hikari Home Hub"}), timeout=5) as response:
-                data = response.read(limit + 1)
-        except HTTPError as error:
-            error.close()
-            raise ValueError(f"Kodik {stage} returned HTTP {error.code}") from None
-        if len(data) > limit:
-            raise ValueError("Kodik response exceeded its limit")
-        return data.decode("utf-8", errors="replace")
+class KodikResolver:
+    def __init__(self, stopped, deadline):
+        self.stopped = stopped
+        self.deadline = deadline
+        self.attempt = secrets.token_hex(4)
+        if getattr(sys, "frozen", False) or hasattr(sys, "getandroidapilevel"):
+            import certifi
 
-    official = "https://kodikplayer.com"
-    target_path = url.path + ("?" + url.query if url.query else "")
-    hosts = dict.fromkeys((url.netloc, "kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc"))
-    failures = []
-    for host in hosts:
-        origin = f"https://{host}"
-        try:
-            page = text(origin + target_path, 256 * 1024, "player page")
-        except URLError:
-            failures.append(f"{host}: network error")
-            continue
-        except ValueError as error:
-            failures.append(f"{host}: {error}")
-            continue
-        matches = re.findall(r"\b\w+\.(hash|id|type)\s*=\s*(['\"])([A-Za-z0-9_-]{1,128})\2\s*;", page)
-        fields = {name: value for name, _, value in matches}
-        if fields.keys() == {"hash", "id", "type"}:
-            break
-        failures.append(f"{host}: embed metadata not found")
-    else:
-        raise ValueError("Kodik player unavailable (" + "; ".join(failures) + ")")
-    script = re.search(r'src="(/assets/js/app\.player_single\.[A-Za-z0-9_.-]+\.js)"', page)
-    endpoint = "/ftor"
-    if script:
-        try:
-            script_text = text(origin + script[1], 512 * 1024, "player script")
-        except (URLError, ValueError):
-            script_text = ""
-        encoded = re.search(r'''url\s*:\s*atob\(['"]([A-Za-z0-9+/=]{1,128})['"]\)''', script_text)
-        if encoded:
+            context = ssl.create_default_context(cafile=certifi.where())
+        else:
+            context = ssl.create_default_context()
+        self.context = context
+
+    def log(self, stage, host, outcome):
+        print(f"Home hub: Kodik [{self.attempt}] {stage} {host}: {outcome}", flush=True)
+
+    def check(self):
+        if self.stopped():
+            raise KodikStopped("cancelled")
+        if time.monotonic() >= self.deadline:
+            raise KodikStopped("startup time limit exceeded")
+
+    def text(self, host, path, limit, stage):
+        self.check()
+        if not KODIK_REQUEST_SLOTS.acquire(blocking=False):
+            self.log(stage, host, "request limit reached")
+            return None
+        done = threading.Event()
+        abandoned = threading.Event()
+        data, outcome = None, "network error"
+        deadline = min(self.deadline, time.monotonic() + KODIK_REQUEST_TIMEOUT)
+
+        def fetch():
+            nonlocal data, outcome
             try:
-                endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
-            except (binascii.Error, UnicodeError):
-                raise ValueError("Kodik endpoint metadata is invalid") from None
-    if not re.fullmatch(r"/[A-Za-z0-9_-]{1,48}", endpoint):
-        raise ValueError("Kodik endpoint is invalid")
-    query = "?" + urlencode(fields)
-    try:
-        body = text(origin + endpoint + query, 128 * 1024, "video links")
-    except (URLError, ValueError):
-        if origin == official:
+                opener = build_opener(NoRedirect(), HTTPSHandler(context=self.context))
+                request = Request(f"https://{host}{path}", headers={"User-Agent": "Hikari Home Hub"})
+                with opener.open(request, timeout=KODIK_REQUEST_TIMEOUT) as response:
+                    chunks = bytearray()
+                    while len(chunks) <= limit and not abandoned.is_set():
+                        chunk = response.read1(min(64 * 1024, limit + 1 - len(chunks)))
+                        if not chunk:
+                            if response.length:
+                                raise HTTPException("truncated response")
+                            break
+                        chunks.extend(chunk)
+                    if len(chunks) <= limit:
+                        data, outcome = chunks, f"HTTP {response.status}"
+                    else:
+                        outcome = "response exceeded size limit"
+            except HTTPError as error:
+                error.close()
+                outcome = f"HTTP {error.code}"
+            except URLError as error:
+                if isinstance(error.reason, ssl.SSLError):
+                    outcome = "TLS error"
+                elif isinstance(error.reason, TimeoutError):
+                    outcome = "timeout"
+            except (HTTPException, OSError, ValueError) as error:
+                outcome = type(error).__name__
+            finally:
+                KODIK_REQUEST_SLOTS.release()
+                done.set()
+
+        # DNS and response headers can block outside the socket timeout. Bound
+        # the caller's wait and also the number of requests still unwinding.
+        try:
+            threading.Thread(target=fetch, daemon=True).start()
+        except RuntimeError:
+            KODIK_REQUEST_SLOTS.release()
+            self.log(stage, host, "could not start request")
+            return None
+        try:
+            while True:
+                self.check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.log(stage, host, "timeout")
+                    return None
+                if done.wait(min(remaining, 0.1)):
+                    self.check()
+                    self.log(stage, host, outcome)
+                    return data.decode("utf-8", errors="replace") if data is not None else None
+        except KodikStopped as error:
+            self.log(stage, host, str(error))
             raise
-        # Embed mirrors do not always serve the video-links endpoint themselves.
-        body = text(official + endpoint + query, 128 * 1024, "video links")
-    payload = json.loads(body)
-    links = payload.get("links") if isinstance(payload, dict) else None
-    if not isinstance(links, dict):
-        raise ValueError("Kodik did not return video links")
+        finally:
+            abandoned.set()
+
+    def candidates(self, source):
+        url = urlsplit(source)
+        path = url.path + ("?" + url.query if url.query else "")
+        official = "kodikplayer.com"
+        hosts = dict.fromkeys((url.netloc, official, "kodik.info", "kodik.biz", "kodik.cc"))
+        seen = set()
+        for host in hosts:
+            page = self.text(host, path, 256 * 1024, "player page")
+            if page is None:
+                continue
+            matches = re.findall(r"\b\w+\.(hash|id|type)\s*=\s*(['\"])([A-Za-z0-9_-]{1,128})\2\s*;", page)
+            fields = {name: value for name, _, value in matches}
+            if fields.keys() != {"hash", "id", "type"}:
+                self.log("player page", host, "embed metadata not found")
+                continue
+            endpoint = self.endpoint(host, page)
+            if endpoint is None:
+                continue
+            query = "?" + urlencode(fields)
+            # Embed mirrors do not always serve the video-links endpoint themselves.
+            for api_host in dict.fromkeys((host, official)):
+                body = self.text(api_host, endpoint + query, 128 * 1024, "video links")
+                if body is None:
+                    continue
+                try:
+                    payload = json.loads(body)
+                except (ValueError, RecursionError):
+                    self.log("video links", api_host, "invalid JSON")
+                    continue
+                links = payload.get("links") if isinstance(payload, dict) else None
+                candidates = list(kodik_media_links(links)) if isinstance(links, dict) else []
+                if not candidates:
+                    self.log("video links", api_host, "no supported CDN link")
+                for candidate in candidates:
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        yield candidate
+
+    def endpoint(self, host, page):
+        script = re.search(r'''src\s*=\s*(['"])(/assets/js/app\.player_single\.[A-Za-z0-9_.-]+\.js)\1''', page)
+        endpoint = "/ftor"
+        if script:
+            script_text = self.text(host, script[2], 512 * 1024, "player script")
+            if script_text is None:
+                return endpoint  # Older embeds can still use the standard endpoint.
+            encoded = re.search(r'''url\s*:\s*atob\(['"]([A-Za-z0-9+/=]{1,128})['"]\)''', script_text)
+            if encoded:
+                try:
+                    endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
+                except (binascii.Error, UnicodeError):
+                    self.log("player script", host, "invalid endpoint metadata")
+                    return None
+        if not re.fullmatch(r"/[A-Za-z0-9_-]{1,48}", endpoint):
+            self.log("player script", host, "invalid endpoint")
+            return None
+        return endpoint
+
+
+def kodik_media_links(links):
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     shift = str.maketrans(alphabet, "STUVWXYZABCDEFGHIJKLMNOPQRstuvwxyzabcdefghijklmnopqr")
     for quality in ("360", "480", "240", "720", "1080"):
@@ -159,8 +244,7 @@ def resolve_kodik(source):
             if candidate.startswith("//"):
                 candidate = "https:" + candidate
             if valid_source(candidate) and KODIK_CDN.fullmatch(urlsplit(candidate).netloc):
-                return candidate
-    raise ValueError("Kodik did not return a supported HTTPS CDN link")
+                yield candidate
 
 
 @dataclass
@@ -170,6 +254,7 @@ class Job:
     viewers: set = field(default_factory=set)
     cancelled: threading.Event = field(default_factory=threading.Event)
     accessed: float = field(default_factory=time.monotonic)
+    published: bool = False
 
 
 class Hub:
@@ -265,17 +350,15 @@ class Hub:
         directory = self.directory / identity
         ready = False
         try:
-            media = resolve_kodik(job.source)
-        except (OSError, HTTPException, ValueError) as error:
-            if type(error) is ValueError and str(error).startswith("Kodik "):
-                print(f"Home hub: {error}", flush=True)
-            print("Home hub: could not resolve the provider's video link", flush=True)
-        else:
-            try:
-                if not job.cancelled.is_set():
-                    ready = self.transcode_media(directory, media, job.cancelled)
-            except OSError as error:
-                print(f"Home hub: could not run the encoder or access its output ({type(error).__name__})", flush=True)
+            if not job.cancelled.is_set() and not self.stopping.is_set():
+                if urlsplit(job.source).netloc in KODIK_HOSTS:
+                    ready = self.transcode_kodik(directory, job)
+                else:
+                    with self.lock:
+                        job.published = True
+                    ready = self.transcode_media(directory, job.source, job.cancelled)
+        except OSError as error:
+            print(f"Home hub: could not run the encoder or access its output ({type(error).__name__})", flush=True)
         finally:
             with self.lock:
                 job.state = "ready" if ready else "failed"
@@ -288,7 +371,54 @@ class Hub:
             if ready:
                 print("Home hub: episode ready", flush=True)
 
-    def transcode_media(self, directory, source, cancelled):
+    def transcode_kodik(self, directory, job):
+        started = time.monotonic()
+        resolver = KodikResolver(lambda: job.cancelled.is_set() or self.stopping.is_set(),
+                                 started + KODIK_RESOLVE_TIMEOUT)
+        origin = urlsplit(job.source).netloc
+        try:
+            for media in resolver.candidates(job.source):
+                resolver.check()
+                host = urlsplit(media).netloc
+                resolver.log("CDN", host, "opening stream")
+                start_deadline = min(resolver.deadline, time.monotonic() + KODIK_START_TIMEOUT)
+
+                def allow_start():
+                    if job.published:
+                        return True
+                    if time.monotonic() >= start_deadline:
+                        resolver.log("CDN", host, "stream startup timed out")
+                        return False
+                    if all((directory / name).is_file()
+                           for name in ("index.m3u8", "segment00000.ts", "segment00001.ts")):
+                        with self.lock:
+                            if job.cancelled.is_set() or self.stopping.is_set():
+                                return False
+                            job.published = True
+                        resolver.log("CDN", host, "stream published")
+                    return True
+
+                encoded = self.transcode_media(directory, media, job.cancelled, started + JOB_TIMEOUT, allow_start)
+                if not job.published:
+                    resolver.check()
+                    encoded = encoded and time.monotonic() < start_deadline
+                if encoded and (directory / "segment00000.ts").is_file():
+                    resolver.log("CDN", host, "stream ready")
+                    return True
+                if job.published:
+                    resolver.log("CDN", host, "stream ended after publication")
+                    return False
+                resolver.log("CDN", host, "could not start stream")
+                # Pending output was never served. Do not mix files from two inputs.
+                shutil.rmtree(directory)
+                directory.mkdir()
+        except KodikStopped as error:
+            resolver.log("startup", origin, str(error))
+            return False
+        resolver.log("startup", origin, "no playable stream")
+        return False
+
+    def transcode_media(self, directory, source, cancelled, deadline=None, allow_start=None):
         args = ["-nostdin", "-hide_banner", "-loglevel", "error",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
@@ -301,7 +431,8 @@ class Hub:
                 "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
                 "-hls_segment_type", "mpegts",
                 "-hls_segment_filename", str(directory / "segment%05d.ts"), str(directory / "index.m3u8")]
-        deadline = time.monotonic() + JOB_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + JOB_TIMEOUT
 
         def should_stop():
             if cancelled.wait(0.25) or self.stopping.is_set():
@@ -312,7 +443,7 @@ class Hub:
             if output_size(directory) >= MAX_BYTES:
                 print("Home hub: conversion exceeded the disk limit", flush=True)
                 return True
-            return False
+            return allow_start is not None and not allow_start()
 
         encoded = self.encode(args, should_stop)
         playlist = directory / "index.m3u8"
@@ -396,7 +527,8 @@ class Handler(BaseHTTPRequestHandler):
                 job.accessed = time.monotonic()
             file = None
             directory = hub.directory / identity
-            if state == "ready" or (state == "pending" and self.headers.get("X-Hikari-Progressive") == "1"
+            if state == "ready" or (state == "pending" and job.published
+                                    and self.headers.get("X-Hikari-Progressive") == "1"
                                     and (directory / "segment00001.ts").is_file()):
                 try:
                     file = (directory / name).open("rb")

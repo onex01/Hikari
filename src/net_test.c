@@ -449,7 +449,7 @@ static int launch_video(const char *url, const Playback *video, int *started)
     return result;
 }
 
-static int record_history(const char *token, int release, int source, int episode)
+static HistoryResult record_history(const char *token, int release, int source, int episode)
 {
     char route[96];
     snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
@@ -457,21 +457,28 @@ static int record_history(const char *token, int release, int source, int episod
     int code;
     int parsed = api_code(root, &code);
     cJSON_Delete(root);
-    return parsed ? -1 : code;
+    if (parsed) {
+        hikari_log("Record history: no API code, retry pending");
+        return HISTORY_RETRY;
+    }
+    hikari_log("Record history: API code %d", code);
+    if (code == 0) return HISTORY_RECORDED;
+    if (code == 1) return HISTORY_RETRY; /* Anixart UnexpectedError */
+    return HISTORY_REJECTED;
 }
 
 static int restore_wifi(void)
 {
-    https_api_close();
     report("Wi-Fi restore: restarting network");
+    https_api_close();
     if (wifi_active) psp_net_stop();
     const char *stage;
-    power_state_acknowledge_network();
-    int rc = psp_net_start(wifi_profile, &wifi_profile, &stage);
+    int selected_profile;
+    int rc = psp_net_start(wifi_profile, &selected_profile, &stage);
     wifi_active = rc >= 0;
+    if (selected_profile) wifi_profile = selected_profile;
     if (rc < 0) report("Wi-Fi restore: %s: 0x%08X", stage, (unsigned)rc);
     else report("Wi-Fi restored (GOT_IP), profile %d", wifi_profile);
-    if (!wifi_profile) wifi_profile = HIKARI_WIFI_PROFILE;
     return rc;
 }
 

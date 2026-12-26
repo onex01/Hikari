@@ -45,6 +45,7 @@ typedef struct {
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
     int fullscreen, debug, video_status, confirm_logout, history_changed;
     int show_hubs, hub_selection, hub_notice, hub_mode;
+    int wifi_recovering;
     HubList hubs;
     Playback video;
     size_t screenshot, comment;
@@ -57,13 +58,14 @@ typedef struct {
     char query[256];
 } View;
 
-enum { FETCH_PAGE, FETCH_DETAILS, FETCH_COUNTS };
+enum { FETCH_PAGE, FETCH_DETAILS, FETCH_COUNTS, FETCH_HISTORY };
 typedef struct {
     SceUID thread;
     atomic_int cancelled, done;
     const CatalogActions *actions;
     const char *token;
     int kind, tab, release, number, next, total, status;
+    HistoryEntry history;
     enum LibraryList list;
     char query[256];
     Profile profile;
@@ -263,6 +265,7 @@ static size_t visible_releases(const Catalog *catalog, unsigned int mask, const 
 
 static void draw_image(View *view, int x, int y, int width, int height)
 {
+    if (view->wifi_recovering) return;
     int state = artwork_state();
     if (state == ART_READY) artwork_draw(view->offset, x, y, width, height);
     else if (state != ART_EMPTY) ui_font_text(x + 5, y + height / 2 - 7, width - 10, 0, muted,
@@ -272,7 +275,7 @@ static void draw_image(View *view, int x, int y, int width, int height)
 static void render_debug(View *view)
 {
     HeapStats heap = diagnostics_heap(0);
-    ArtworkStats art = artwork_stats();
+    ArtworkStats art = view->wifi_recovering ? (ArtworkStats){0} : artwork_stats();
     char line[150];
     snprintf(line, sizeof(line), "Heap: %u / %u KiB   %s: %u KiB", (unsigned)(heap.used / 1024),
              (unsigned)(heap.reserved / 1024), TR("пик выборки", "sampled peak"), (unsigned)(heap.peak / 1024));
@@ -449,6 +452,8 @@ static void render(View *view, const Profile *profile, const char *version, cons
     ui_font_target(view->offset);
     ui_font_text(14, 4, 120, 1, accent, "Hikari");
     ui_font_text(403, 9, 64, 0, muted, version);
+    if (view->wifi_recovering)
+        ui_font_text(220, 9, 172, 0, muted, TR("Восстанавливаем Wi-Fi…", "Restoring Wi-Fi…"));
     for (int i = 0; i < TABS; ++i)
         ui_font_text(17 + i * 93, 34, 86, 0, i == view->tab ? white : muted, TR(tabs[i], tabs_en[i]));
 
@@ -587,6 +592,9 @@ static int fetch_catalog(SceSize args, void *argp)
     if (fetch.kind == FETCH_PAGE) {
         fetch.status = fetch.actions->page(fetch.token, fetch.list, fetch.number, fetch.query,
                                            &fetch.data.page, &fetch.next, &fetch.total);
+    } else if (fetch.kind == FETCH_HISTORY) {
+        fetch.status = fetch.actions->record_history(fetch.token, fetch.history.release,
+                                                     fetch.history.source, fetch.history.episode);
     } else if (fetch.kind == FETCH_DETAILS) {
         fetch.status = fetch.actions->details(fetch.token, fetch.release, &fetch.data.details);
     } else {
@@ -619,6 +627,20 @@ static void finish_fetch(void)
     secret_clear(fetch.query, sizeof(fetch.query));
 }
 
+static void finish_history_fetch(View *view, HistoryQueue *history)
+{
+    /* A response already received before cancellation still confirms the write. */
+    finish_fetch();
+    history_queue_finish(history, fetch.number, fetch.status, sceKernelGetSystemTimeWide());
+    if (fetch.status != HISTORY_RECORDED) return;
+    for (unsigned int i = 0; i < PAGE_CACHE_LIMIT; ++i)
+        if (page_cache[i].list == HISTORY) page_cache[i].expires = 0;
+    if (view->list == HISTORY) {
+        if (view->tab == LIBRARY && view->details) view->history_changed = 1;
+        else view->library = (Page){0};
+    }
+}
+
 static int start_fetch(int kind, const View *view, const Profile *profile, enum LibraryList list, int number,
                        const CatalogActions *actions, const char *token)
 {
@@ -648,6 +670,43 @@ static int start_fetch(int kind, const View *view, const Profile *profile, enum 
     return -1;
 }
 
+typedef struct {
+    SceUID thread;
+    atomic_int done;
+    unsigned int generation;
+    int status;
+    const CatalogActions *actions;
+} WifiRecovery;
+
+static int restore_network(SceSize args, void *argp)
+{
+    (void)args;
+    WifiRecovery *job = *(WifiRecovery **)argp;
+    hikari_log("Wi-Fi restore: stopping artwork, generation %u", job->generation);
+    artwork_stop();
+    /* Artwork cancellation can outlast another sleep cycle. */
+    if (power_state_wake_pending() || job->generation != power_state_network_generation())
+        job->status = -1;
+    else job->status = job->actions->restore_wifi();
+    atomic_store(&job->done, 1);
+    return 0;
+}
+
+static int start_network_restore(WifiRecovery *job, unsigned int generation)
+{
+    job->generation = generation;
+    atomic_store(&job->done, 0);
+    job->thread = sceKernelCreateThread("Hikari Wi-Fi", restore_network, 0x30, 48 * 1024,
+                                        PSP_THREAD_ATTR_USER, NULL);
+    if (job->thread < 0) return job->thread;
+    int rc = sceKernelStartThread(job->thread, sizeof(job), &job);
+    if (rc < 0) {
+        sceKernelDeleteThread(job->thread);
+        job->thread = -1;
+    }
+    return rc;
+}
+
 int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
                    const char *token, Settings *settings, const CatalogActions *actions)
 {
@@ -660,31 +719,55 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     unsigned int previous = 0xffffffffu;
     unsigned int network_frames = 0;
     uint64_t retry_wifi_at = 0;
+    WifiRecovery wifi = { .thread = -1, .actions = actions };
+    unsigned int observed_generation = power_state_network_generation();
+    int artwork_paused = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
-    int history_release = 0, history_source = 0, history_episode = 0;
-    uint64_t retry_history_at = 0;
+    HistoryQueue history = {0};
     init_display(&view);
     for (;;) {
-        if (power_state_network_changed() ||
-            (retry_wifi_at && sceKernelGetSystemTimeWide() >= retry_wifi_at)) {
-            atomic_store(&fetch.cancelled, 1);
-            finish_fetch();
-            artwork_stop();
-            int rc = actions->restore_wifi();
-            retry_wifi_at = rc < 0 ? sceKernelGetSystemTimeWide() + 5000000 : 0;
-            artwork_start(settings->executable);
-            stats_requested = 0;
-        }
-        if (history_release && !retry_wifi_at && !power_state_network_changed() &&
-            fetch.thread < 0 && sceKernelGetSystemTimeWide() >= retry_history_at) {
-            int rc = actions->record_history(token, history_release, history_source, history_episode);
-            if (rc == 0) {
-                clear_catalog_cache();
-                if (view.list == HISTORY && !view.details) view.library = (Page){0};
+        power_state_poll_wake(wifi.thread < 0);
+        if (wifi.thread >= 0 && atomic_load(&wifi.done)) {
+            sceKernelWaitThreadEnd(wifi.thread, NULL);
+            sceKernelDeleteThread(wifi.thread);
+            wifi.thread = -1;
+            retry_wifi_at = 0;
+            if (wifi.status >= 0) {
+                power_state_acknowledge_network(wifi.generation);
+                hikari_log("Wi-Fi restore: connected for generation %u", wifi.generation);
+            } else if (!power_state_wake_pending() && wifi.generation == power_state_network_generation()) {
+                retry_wifi_at = sceKernelGetSystemTimeWide() + 5000000;
             }
-            if (rc >= 0) history_release = 0;
-            else retry_history_at = sceKernelGetSystemTimeWide() + 15000000;
         }
+        unsigned int generation = power_state_network_generation();
+        if (observed_generation != generation) retry_wifi_at = 0;
+        observed_generation = generation;
+        int waiting_for_wake = power_state_wake_pending();
+        int network_changed = power_state_network_changed();
+        if (network_changed) {
+            if (fetch.thread >= 0 && !atomic_exchange(&fetch.cancelled, 1))
+                hikari_log("Wi-Fi restore: requested catalog worker cancellation");
+            stats_requested = 0;
+            if (!waiting_for_wake && fetch.thread < 0 && wifi.thread < 0 &&
+                (uint64_t)sceKernelGetSystemTimeWide() >= retry_wifi_at) {
+                int rc = start_network_restore(&wifi, generation);
+                if (rc < 0) {
+                    hikari_log("Wi-Fi restore: could not start worker (0x%08X)", (unsigned int)rc);
+                    retry_wifi_at = sceKernelGetSystemTimeWide() + 5000000;
+                } else {
+                    artwork_paused = 1;
+                    retry_wifi_at = 0;
+                }
+            }
+        }
+        int network_ready = !network_changed && wifi.thread < 0 && !retry_wifi_at;
+        if (artwork_paused && network_ready) {
+            if (artwork_start(settings->executable) != 0) hikari_log("Artwork worker unavailable after wake");
+            artwork_paused = 0;
+        }
+        view.wifi_recovering = !network_ready;
+        if (fetch.thread >= 0 && fetch.kind == FETCH_HISTORY && atomic_load(&fetch.done))
+            finish_history_fetch(&view, &history);
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
                      view.tab == DISCOVER && view.more.status ? &view.more : NULL;
         Catalog *remote = view.tab == LIBRARY ? &library : view.tab == FIND ? &search_results : &more_results;
@@ -692,7 +775,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         if (view.tab == LIBRARY && page->status == IDLE) page->status = LOADING;
         enum LibraryList list = view.tab == FIND ? SEARCH : view.tab == LIBRARY ? (enum LibraryList)view.list :
             view.shelf == 1 ? MORE_RECOMMENDED : view.shelf == 2 ? MORE_WATCHING : MORE_RELEASES;
-        if (fetch.thread >= 0) {
+        if (fetch.thread >= 0 && fetch.kind != FETCH_HISTORY) {
             int current = fetch.tab == view.tab;
             if (fetch.kind == FETCH_PAGE)
                 current = current && page && page->status == LOADING && fetch.list == list &&
@@ -715,14 +798,24 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 finish_fetch();
             }
         }
+        if (fetch.thread < 0 && network_ready && !power_state_network_changed() && !view.confirm_logout) {
+            uint64_t now = sceKernelGetSystemTimeWide();
+            int index = history_queue_ready(&history, now);
+            if (index >= 0) {
+                /* Playback cannot enqueue another episode while this API job owns the worker. */
+                fetch.history = history.entries[index];
+                if (start_fetch(FETCH_HISTORY, &view, profile, HISTORY, index, actions, token))
+                    history_queue_finish(&history, index, HISTORY_RETRY, now);
+            }
+        }
         if (fetch.thread < 0) {
             if (page && page->status == LOADING) {
-                if (!restore_cached_page(&view, page, profile, remote, list) && !retry_wifi_at &&
+                if (!restore_cached_page(&view, page, profile, remote, list) && network_ready &&
                     start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
             } else if (view.details && view.detail_status == LOADING) {
-                if (!restore_cached_details(&view) && !retry_wifi_at &&
+                if (!restore_cached_details(&view) && network_ready &&
                     start_fetch(FETCH_DETAILS, &view, profile, list, 0, actions, token)) view.detail_status = FAILED;
-            } else if (view.tab == ACCOUNT && !stats_requested && !retry_wifi_at) {
+            } else if (view.tab == ACCOUNT && !stats_requested && network_ready) {
                 stats_requested = 1;
                 if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0)
                     start_fetch(FETCH_COUNTS, &view, profile, list, 0, actions, token);
@@ -732,7 +825,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
-        if (!retry_wifi_at && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
+        if (network_ready && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
             view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
             artwork_request("", ART_THUMBNAIL);
             render(&view, profile, version, items, count, *selected, page, source);
@@ -741,7 +834,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             view.video.selected = 0;
             view.video_status = LOADED;
         }
-        if (!retry_wifi_at && fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
+        if (network_ready && fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
             render(&view, profile, version, items, count, *selected, page, source);
             view.comment_count = actions->comments(token, view.video.release, view.comment_page,
                 view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
@@ -755,29 +848,40 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         }
         enum ArtworkSize image_size = ART_THUMBNAIL;
         if (view.details) image_size = view.detail_tab == GALLERY ? ART_GALLERY : ART_CARD;
-        artwork_request(image, image_size);
-        artwork_poll();
+        if (network_ready) {
+            artwork_request(image, image_size);
+            artwork_poll();
+        }
         render(&view, profile, version, items, count, *selected, page, source);
         unsigned int pressed = 0, idle_frames = 0;
         while (!pressed) {
+            power_state_poll_wake(wifi.thread < 0);
+            if (generation != power_state_network_generation() ||
+                waiting_for_wake != power_state_wake_pending()) {
+                previous = 0xffffffffu;
+                break;
+            }
+            if ((wifi.thread >= 0 && atomic_load(&wifi.done)) ||
+                (retry_wifi_at && !waiting_for_wake && (uint64_t)sceKernelGetSystemTimeWide() >= retry_wifi_at)) break;
             SceCtrlData pad;
-            if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
+            if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) {
+                sceKernelDelayThread(16000);
+                continue;
+            }
             if (++network_frames >= 60) {
                 network_frames = 0;
-                if (fetch.thread < 0) https_api_maintain();
+                if (network_ready && fetch.thread < 0) https_api_maintain();
             }
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
-            if (power_state_network_changed() ||
-                (retry_wifi_at && sceKernelGetSystemTimeWide() >= retry_wifi_at)) {
-                pressed = 0;
-                break;
-            }
             if (!pressed && fetch.thread >= 0 && atomic_load(&fetch.done)) break;
-            if (!pressed && (artwork_poll() || (view.debug && ++idle_frames >= 20))) {
+            if (!pressed && fetch.thread < 0 && network_ready && !view.confirm_logout &&
+                history_queue_ready(&history, sceKernelGetSystemTimeWide()) >= 0) break;
+            if (!pressed && ((network_ready && artwork_poll()) || (view.debug && ++idle_frames >= 20))) {
                 idle_frames = 0;
                 render(&view, profile, version, items, count, *selected, page, source);
             }
+            if (!pressed) sceKernelDelayThread(16000);
         }
         if (!pressed) continue;
         if (view.show_hubs) {
@@ -807,7 +911,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 secret_clear(&first, sizeof(first));
                 index = 0;
                 changed = 1;
-            } else if (pressed & PSP_CTRL_CROSS) {
+            } else if (network_ready && (pressed & PSP_CTRL_CROSS)) {
                 HubEntry item = {.mode = view.hub_mode};
                 char credential[65] = "";
                 sceGuTerm();
@@ -828,7 +932,8 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         if (!strcmp(existing->host, item.host) && ((existing->mode <= HUB_HOME) == (item.mode <= HUB_HOME))) break;
                     }
                     if (index == HOME_HUB_LIMIT) rc = -1;
-                    else if (https_hub_pair(item.host, item.mode != HUB_HOME, credential, item.key, item.fingerprint)) rc = -2;
+                    else if (power_state_network_changed() ||
+                             https_hub_pair(item.host, item.mode != HUB_HOME, credential, item.key, item.fingerprint)) rc = -2;
                     else {
                         updated.entries[index] = item;
                         if (index == count) ++updated.count;
@@ -850,7 +955,8 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             continue;
         }
         if (view.confirm_logout) {
-            if (pressed & PSP_CTRL_CROSS) {
+            if (network_ready && (pressed & PSP_CTRL_CROSS)) {
+                if (fetch.thread >= 0 && fetch.kind == FETCH_HISTORY) atomic_store(&fetch.cancelled, 1);
                 if (token_file_logout(settings->executable) == 0) {
                     result = UI_LOGOUT;
                     break;
@@ -868,7 +974,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             else if (pressed & PSP_CTRL_SQUARE) { diagnostics_heap(1); view.notice = 0; }
             else if (pressed & PSP_CTRL_CROSS) {
                 HeapStats heap = diagnostics_heap(0);
-                ArtworkStats art = artwork_stats();
+                ArtworkStats art = view.wifi_recovering ? (ArtworkStats){0} : artwork_stats();
                 hikari_log("Debug: heap=%u peak_sample=%u arena=%u system_free=%u system_largest=%u vram_frames=%u json_peak=%u artwork=%u hits=%u downloads=%u failures=%u jpeg_bytes=%u cpu_mhz=%d",
                     (unsigned)heap.used, (unsigned)heap.peak, (unsigned)heap.arena,
                     (unsigned)sceKernelTotalFreeMemSize(), (unsigned)sceKernelMaxFreeMemSize(), FRAME_BYTES * 2,
@@ -916,7 +1022,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
                         video->player = (video->player + 1) % PLAYER_COUNT;
                         view.video_status = VIDEO_OK;
-                    } else if (fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
+                    } else if (network_ready && fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
                         char url[VIDEO_URL_SIZE];
                         view.video_status = -1;
                         render(&view, profile, version, items, count, *selected, page, source);
@@ -926,19 +1032,17 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                             int started = 0;
                             view.video_status = actions->video_launch(url, video, &started);
                             if (started) {
-                                history_release = video->release;
-                                history_source = video->source;
-                                history_episode = video->episode;
-                                retry_history_at = 0;
-                                if (view.tab == LIBRARY && view.list == HISTORY) view.history_changed = 1;
+                                int dropped = history_queue_push(&history, video->release, video->source, video->episode);
+                                if (dropped) hikari_log("Record history: queue full, dropped release %d", dropped);
                             }
                             playback_progress(settings->executable, video, profile->id);
+                            if (power_state_video_interrupted()) hikari_log("Power: restoring catalog display");
                             sceGuTerm();
                             init_display(&view);
                             previous = 0xffffffffu;
                             render(&view, profile, version, items, count, *selected, page, source);
                             power_state_end_video();
-                            if (!power_state_network_changed()) artwork_start(settings->executable);
+                            artwork_paused = 1;
                         }
                         secret_clear(url, sizeof(url));
                     }
@@ -959,7 +1063,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             } else if (view.detail_tab == BOOKMARK && view.detail_status != LOADING) {
                 if (pressed & PSP_CTRL_UP) view.bookmark = (view.bookmark + 5) % 6;
                 if (pressed & PSP_CTRL_DOWN) view.bookmark = (view.bookmark + 1) % 6;
-                if (fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
+                if (network_ready && fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
                     int old_status = view.detail_status == LOADED || view.bookmark_changed ? view.release.list_status :
                         view.tab == LIBRARY && view.list < FAVORITES ? view.list + 1 : -1;
                     view.notice = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark) == 0 ? 1 : -1;
@@ -1029,15 +1133,16 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
         } else if (view.tab == ACCOUNT) {
             if (pressed & PSP_CTRL_CROSS) view.tab = LIBRARY;
-            if (pressed & PSP_CTRL_SELECT) {
+            if (network_ready && (pressed & PSP_CTRL_SELECT) && (fetch.thread < 0 || fetch.kind != FETCH_HISTORY)) {
                 char id_text[16];
                 atomic_store(&fetch.cancelled, 1);
                 sceGuTerm();
                 if (osk_input(ui_string(settings, "ID профиля Anixart", "Anixart profile ID"), id_text, sizeof(id_text)) == 0) {
                     char *end;
                     long id = strtol(id_text, &end, 10);
-                    finish_fetch();
-                    if (end != id_text && !*end && id > 0 && id <= INT_MAX && actions->profile(token, (int)id, profile) == 0) {
+                    if (!power_state_network_changed()) finish_fetch();
+                    if (fetch.thread < 0 && end != id_text && !*end && id > 0 && id <= INT_MAX &&
+                        !power_state_network_changed() && actions->profile(token, (int)id, profile) == 0) {
                         clear_catalog_cache();
                         profile_id_save(settings->executable, token, profile->id);
                         view.library = (Page){0};
@@ -1050,7 +1155,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 previous = 0xffffffffu;
             }
             if (pressed & PSP_CTRL_TRIANGLE) {
-                atomic_store(&fetch.cancelled, 1);
+                if (fetch.kind != FETCH_HISTORY) atomic_store(&fetch.cancelled, 1);
                 profile->favorites = -1;
                 for (int i = 0; i < 5; ++i) profile->counts[i] = -1;
                 stats_requested = 0;
@@ -1112,6 +1217,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     }
     atomic_store(&fetch.cancelled, 1);
     finish_fetch();
+    if (wifi.thread >= 0) {
+        sceKernelWaitThreadEnd(wifi.thread, NULL);
+        sceKernelDeleteThread(wifi.thread);
+        if (wifi.status >= 0) power_state_acknowledge_network(wifi.generation);
+    }
     clear_catalog_cache();
     sceGuTerm();
     if (result == UI_LOGOUT) {

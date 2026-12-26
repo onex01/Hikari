@@ -6,6 +6,10 @@
 #include "native_avc.h"
 #include "home_hubs.h"
 #include "catalog_disk.h"
+#include "history_queue.h"
+#include "native_player.h"
+#include "log.h"
+#include <pspiofilemgr.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -435,9 +439,96 @@ static void catalog_disk_tests(void)
     assert(rmdir(dir) == 0);
 }
 
+static PlaybackResult direct_result, hub_result;
+static int direct_status, hub_status;
+static unsigned hub_resume;
+
+int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result)
+{
+    (void)url;
+    *result = hub ? hub_result : direct_result;
+    if (hub) hub_resume = resume;
+    return hub ? hub_status : direct_status;
+}
+
+void hikari_log(const char *format, ...)
+{
+    (void)format;
+}
+
+int sceIoMkdir(const char *path, SceMode mode)
+{
+    return mkdir(path, mode);
+}
+
+static void playback_started_tests(void)
+{
+    const char *url = "https://cdn.example/episode.m3u8";
+    const char *executable = "playback/EBOOT.PBP";
+    Playback video = { .release = 10, .episode = 7, .count = 1, .choices = {{ .id = 7 }} };
+    int started;
+    assert(!mkdir("playback", 0700));
+
+    direct_result = (PlaybackResult){ .frames = 1, .position = 42 };
+    direct_status = NATIVE_NEEDS_HUB;
+    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_REQUIRED && started);
+    playback_progress(executable, &video, 1);
+    assert(video.choices[0].seconds == 42);
+
+    HubList hubs = { .count = 1, .entries = {{ .host = "hub.example.net", .mode = HUB_OPEN }} };
+    assert(!home_hubs_save(executable, &hubs));
+    hub_status = -1;
+    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_ERROR && started);
+    assert(hub_resume == 42);
+    playback_progress(executable, &video, 1);
+    assert(video.choices[0].seconds == 42);
+
+    direct_result = (PlaybackResult){0};
+    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_ERROR && !started);
+    hub_status = 0;
+    hub_result = (PlaybackResult){ .frames = 3, .position = 43 };
+    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_OK && started);
+    playback_progress(executable, &video, 1);
+    assert(video.choices[0].seconds == 43);
+}
+
+static void history_queue_tests(void)
+{
+    HistoryQueue queue = {0};
+    const uint64_t first_attempt = 100, retry_at = first_attempt + 15000000;
+    assert(history_queue_ready(&queue, first_attempt) == -1);
+    assert(history_queue_push(&queue, 10, 2, 7) == 0);
+    assert(history_queue_ready(&queue, first_attempt) == 0);
+    history_queue_finish(&queue, 0, HISTORY_RETRY, first_attempt);
+    assert(history_queue_ready(&queue, retry_at - 1) == -1);
+    assert(history_queue_ready(&queue, retry_at) == 0);
+
+    assert(history_queue_push(&queue, 20, 3, 1) == 0);
+    assert(history_queue_ready(&queue, first_attempt) == 1);
+    history_queue_finish(&queue, 1, HISTORY_RECORDED, first_attempt);
+    assert(queue.count == 1 && queue.entries[0].release == 10 && queue.entries[0].episode == 7);
+
+    assert(history_queue_push(&queue, 30, 4, 5) == 0);
+    assert(history_queue_push(&queue, 10, 9, 8) == 0);
+    assert(queue.count == 2 && queue.entries[0].release == 30);
+    assert(queue.entries[1].release == 10 && queue.entries[1].source == 9 && queue.entries[1].episode == 8);
+    assert(queue.entries[1].retry_at == 0);
+    history_queue_finish(&queue, 0, HISTORY_REJECTED, first_attempt);
+    assert(queue.count == 1 && queue.entries[0].release == 10);
+
+    for (int i = 0; i < HISTORY_QUEUE_LIMIT - 1; ++i)
+        assert(history_queue_push(&queue, 100 + i, 2, 3) == 0);
+    assert(history_queue_push(&queue, 100, 5, 6) == 0);
+    assert(history_queue_push(&queue, 200, 2, 3) == 10);
+    assert(queue.count == HISTORY_QUEUE_LIMIT && queue.entries[0].release == 101);
+    assert(queue.entries[HISTORY_QUEUE_LIMIT - 1].release == 200);
+}
+
 int main(void)
 {
     catalog_disk_tests();
+    history_queue_tests();
+    playback_started_tests();
     hub_settings_tests();
     http_keep_alive_tests();
     http_range_tests();
@@ -459,6 +550,6 @@ int main(void)
     assert(!strcmp(encoded, "a%20%26%3D%25%2B%D1%8F"));
     assert(url_encode("&", encoded, 3) < 0);
     json_tests(); file_tests(); video_tests();
-    puts("All HTTP, JSON, URL encoding, token-file and native media tests passed.");
+    puts("All HTTP, JSON, URL encoding, token-file, history queue and native media tests passed.");
     return 0;
 }
