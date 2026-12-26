@@ -14,10 +14,11 @@ ASFLAGS := -DHIKARI_API_CA_PEM='"$(CERTIFICATE)"'
 # mbedTLS 2.28 calls time() to check X.509 validity. Supply Hikari's UTC clock.
 LDFLAGS := -Wl,--wrap=time,-u,sceUtilityGetSystemParamInt
 LIBS := -lcjson -lmbedtls -lmbedx509 -lmbedcrypto -lpspnet_inet -lpspnet_resolver \
-        -lpspwlan -lpsputility -lpsprtc -lpspdisplay
+        -lpspwlan -lpsputility -lpsprtc -lpspgu
 
 EXTRA_TARGETS := EBOOT.PBP
 PSP_EBOOT_TITLE := Hikari
+PSP_EBOOT_ICON := ../../assets/branding/ICON0.PNG
 EXTRA_CLEAN := $(OBJS:.o=.d)
 
 ifneq ($(strip $(PSPDEV)),)
@@ -33,4 +34,5 @@ include $(PSPSDK)/lib/build.mak
 
 $(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk
 api_ca.o: $(CERTIFICATE)
+$(PSP_EBOOT): $(PSP_EBOOT_ICON)
 -include $(OBJS:.o=.d)

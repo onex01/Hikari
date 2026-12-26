@@ -62,8 +62,8 @@ static void json_tests(void)
     assert(api_login_token(root, token) == 0 && !strcmp(token, "test&=+%"));
     cJSON_Delete(root);
     root = parse("{\"code\":0,\"recommendations\":[],\"watching\":["
-        "{\"id\":1,\"title_ru\":\"Название\",\"title_original\":\"First\"},"
-        "{\"id\":2,\"title_original\":\"日本語\",\"title_alt\":\"Second\"},"
+        "{\"id\":1,\"title_ru\":\"Название\",\"title_original\":\"First\",\"year\":\"2025\",\"episodes_released\":6,\"episodes_total\":12},"
+        "{\"id\":2,\"title_original\":\"日本語\",\"title_alt\":\"Second\",\"year\":\"20x5\",\"episodes_released\":2.5,\"episodes_total\":-2},"
         "{\"id\":3,\"title_ru\":\"Название\"},"
         "{\"id\":0,\"title_original\":\"Bad\"},"
         "{\"id\":4},{\"id\":1.5,\"title_original\":\"Bad\"},null],"
@@ -72,7 +72,10 @@ static void json_tests(void)
         "\"interesting\":[{\"id\":6,\"title_original\":\"Not a release\"}]}");
     assert(api_catalog(root, &catalog) == 0 && catalog.count == 4);
     assert(!strcmp(catalog.items[0].title, "First"));
+    assert(!strcmp(catalog.items[0].year, "2025"));
+    assert(catalog.items[0].episodes_released == 6 && catalog.items[0].episodes_total == 12);
     assert(!strcmp(catalog.items[1].title, "Second"));
+    assert(!catalog.items[1].year[0] && !catalog.items[1].episodes_released && !catalog.items[1].episodes_total);
     assert(!strcmp(catalog.items[2].title, "[No Latin title]"));
     assert(catalog.items[3].id == 5);
     cJSON_Delete(root);

@@ -5,7 +5,12 @@
 
 enum { TOKEN_CAPACITY = 257, CATALOG_LIMIT = 18, HTTP_BODY_LIMIT = 512 * 1024,
        JSON_MEMORY_LIMIT = 6 * 1024 * 1024 };
-typedef struct { int id; char title[96]; } Release;
+typedef struct {
+    int id;
+    char title[96];
+    char year[5];
+    int episodes_released, episodes_total;
+} Release;
 typedef struct { Release items[CATALOG_LIMIT]; size_t count; } Catalog;
 enum TokenFileResult { TOKEN_FILE_OK, TOKEN_FILE_MISSING, TOKEN_FILE_IO,
                        TOKEN_FILE_INVALID, TOKEN_FILE_PATH };

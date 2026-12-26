@@ -1,52 +1,83 @@
 #include "log.h"
 
 #include <errno.h>
+#include <pspiofilemgr.h>
 #include <pspkernel.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static FILE *log_file;
+static SceUID log_fd = -1;
+static char log_device[16];
 static uint64_t started_us;
+static int log_error;
+
+/* Map the executable's mount name to the device used by sceIoSync. */
+static void sync_log(void)
+{
+    if (log_device[0] == '\0') return;
+    int rc = sceIoSync(log_device, 0);
+    if (rc < 0 && !log_error) log_error = rc;
+}
 
 int hikari_log_open(const char *executable)
 {
     static const char filename[] = "hikari.log";
     char path[1024];
     const char *slash = executable != NULL ? strrchr(executable, '/') : NULL;
-    size_t directory = slash != NULL ? (size_t)(slash - executable) + 1 : 0;
+    if (slash == NULL) return -EINVAL;
+    size_t directory = (size_t)(slash - executable) + 1;
     if (directory > sizeof(path) - sizeof(filename))
         return -ENAMETOOLONG;
-    if (directory != 0)
-        memcpy(path, executable, directory);
+    memcpy(path, executable, directory);
     memcpy(path + directory, filename, sizeof(filename));
 
-    log_file = fopen(path, "w");
-    if (log_file == NULL)
-        return -errno;
+    log_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+    if (log_fd < 0) return log_fd;
+    const char *colon = strchr(path, ':');
+    if (strncmp(path, "ms0:", 4) == 0) strcpy(log_device, "msfat0:");
+    else if (colon && (size_t)(colon - path) + 1 < sizeof(log_device))
+        memcpy(log_device, path, (size_t)(colon - path) + 1);
     started_us = sceKernelGetSystemTimeWide();
     return 0;
 }
 
 void hikari_log(const char *format, ...)
 {
-    if (log_file == NULL)
-        return;
+    if (log_fd < 0) return;
+    char line[384];
     uint64_t elapsed_ms = ((uint64_t)sceKernelGetSystemTimeWide() - started_us) / 1000;
-    fprintf(log_file, "[%llu ms] ", (unsigned long long)elapsed_ms);
+    int prefix = snprintf(line, sizeof(line), "[%llu ms] ", (unsigned long long)elapsed_ms);
     va_list args;
     va_start(args, format);
-    vfprintf(log_file, format, args);
+    int written = vsnprintf(line + prefix, sizeof(line) - prefix - 1, format, args);
     va_end(args);
-    fputc('\n', log_file);
-    fflush(log_file);
+    if (written < 0) return;
+    size_t length = strlen(line);
+    line[length++] = '\n';
+    for (size_t offset = 0; offset < length;) {
+        int rc = sceIoWrite(log_fd, line + offset, length - offset);
+        if (rc <= 0) {
+            if (!log_error) log_error = rc < 0 ? rc : -EIO;
+            break;
+        }
+        offset += rc;
+    }
 }
 
-void hikari_log_close(void)
+void hikari_log_sync(void)
 {
-    if (log_file != NULL) {
-        fclose(log_file);
-        log_file = NULL;
+    if (log_fd >= 0) sync_log();
+}
+
+int hikari_log_close(void)
+{
+    if (log_fd >= 0) {
+        int rc = sceIoClose(log_fd);
+        log_fd = -1;
+        if (rc < 0 && !log_error) log_error = rc;
+        sync_log();
     }
+    return log_error;
 }

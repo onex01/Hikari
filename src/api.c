@@ -147,6 +147,15 @@ static const char *ascii_title(const cJSON *item)
     }
     return NULL;
 }
+
+static int episode_count(const cJSON *item, const char *key)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(item, key);
+    if (!cJSON_IsNumber(value) || value->valueint < 0 || value->valuedouble != value->valueint)
+        return 0;
+    return value->valueint;
+}
+
 int api_catalog(const cJSON *root, Catalog *catalog)
 {
     const char *keys[] = { "recommendations", "watching", "discussing" };
@@ -179,6 +188,12 @@ int api_catalog(const cJSON *root, Catalog *catalog)
             release->id = id->valueint;
             const char *title = ascii_title(item);
             snprintf(release->title, sizeof(release->title), "%s", title ? title : "[No Latin title]");
+            const cJSON *year = cJSON_GetObjectItemCaseSensitive(item, "year");
+            if (cJSON_IsString(year) && strlen(year->valuestring) == 4 &&
+                strspn(year->valuestring, "0123456789") == 4)
+                memcpy(release->year, year->valuestring, sizeof(release->year));
+            release->episodes_released = episode_count(item, "episodes_released");
+            release->episodes_total = episode_count(item, "episodes_total");
         }
     }
     return arrays ? 0 : -1;
