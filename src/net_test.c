@@ -18,6 +18,8 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
+#define HIKARI_VERSION "0.3.1"
+
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 static void report(const char *format, ...)
@@ -220,7 +222,7 @@ static void show_catalog(const Catalog *catalog, int log_status)
     for (;;) {
         pspDebugScreenClear();
         pspDebugScreenSetTextColor(0xffefcb78);
-        pspDebugScreenPrintf("HIKARI 0.3.0  /  %s\n\n", details ? "RELEASE" : "CATALOG");
+        pspDebugScreenPrintf("HIKARI " HIKARI_VERSION "  /  %s\n\n", details ? "RELEASE" : "CATALOG");
         pspDebugScreenSetTextColor(0xffffffff);
         if (log_status < 0) pspDebugScreenPrintf("Log I/O error: 0x%08X\n\n", (unsigned int)log_status);
         if (details) {
@@ -276,7 +278,7 @@ int main(int argc, char *argv[])
     if (thread >= 0)
         sceKernelStartThread(thread, 0, NULL);
 
-    report("Hikari 0.3.0 - Login and catalog");
+    report("Hikari " HIKARI_VERSION " - Login and catalog");
     if (log_status != 0)
         report("Could not open hikari.log: 0x%08X", (unsigned int)log_status);
     hikari_log_sync();

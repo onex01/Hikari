@@ -2,16 +2,13 @@
   <title>Hikari — a ray of light</title>
   <defs>
     <linearGradient id="night" x2="1" y2="1">
-      <stop stop-color="#101727"/><stop offset="1" stop-color="#1d3046"/>
-    </linearGradient>
-    <linearGradient id="light" x2="1" y2="1">
-      <stop stop-color="#f9ffed"/><stop offset="1" stop-color="#62dfdc"/>
+      <stop stop-color="#20141b"/><stop offset="1" stop-color="#3d202a"/>
     </linearGradient>
   </defs>
   <rect width="144" height="80" rx="10" fill="url(#night)"/>
-  <rect x="1" y="1" width="142" height="78" rx="9" fill="none" stroke="#354b63"/>
-  <path d="M19 60 33 20h8l-5 15h13l5-15h8L48 60h-8l5-17H33l-6 17z" fill="url(#light)"/>
-  <path d="m66 12 1.6 4.4L72 18l-4.4 1.6L66 24l-1.6-4.4L60 18l4.4-1.6z" fill="#fff0af"/>
+  <rect x="1" y="1" width="142" height="78" rx="9" fill="none" stroke="#f85858" stroke-opacity=".44"/>
+  <path d="M19 60 33 20h8l-5 15h13l5-15h8L48 60h-8l5-17H33l-6 17z" fill="#f85858"/>
+  <path d="m66 12 1.6 4.4L72 18l-4.4 1.6L66 24l-1.6-4.4L60 18l4.4-1.6z" fill="#ffaaaa"/>
   <path d="M65 36v16m0-8h8m0-8v16m5-16v16m5-16v16m0-7 7-9m-7 9 7 7m5 0V40l3-4h3l3 4v12m-9-6h9m5 6V36h7l2 2v4l-2 2h-7m5 0 5 8m5-16v16" fill="none" stroke="#edf9fb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M65 60h60" stroke="#62dfdc" stroke-opacity=".48" stroke-linecap="round"/>
+  <path d="M65 60h60" stroke="#f85858" stroke-opacity=".66" stroke-linecap="round"/>
 </svg>

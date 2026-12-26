@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <pspiofilemgr.h>
+#include <pspkerror.h>
 #include <pspkernel.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -13,11 +14,15 @@ static char log_device[16];
 static uint64_t started_us;
 static int log_error;
 
-/* Map the executable's mount name to the device used by sceIoSync. */
 static void sync_log(void)
 {
     if (log_device[0] == '\0') return;
     int rc = sceIoSync(log_device, 0);
+    /* A mount can support file I/O but not the optional device sync. */
+    if (rc == (int)SCE_KERNEL_ERROR_NODEV || rc == (int)SCE_KERNEL_ERROR_UNSUP) {
+        log_device[0] = '\0';
+        return;
+    }
     if (rc < 0 && !log_error) log_error = rc;
 }
 
@@ -36,8 +41,7 @@ int hikari_log_open(const char *executable)
     log_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
     if (log_fd < 0) return log_fd;
     const char *colon = strchr(path, ':');
-    if (strncmp(path, "ms0:", 4) == 0) strcpy(log_device, "msfat0:");
-    else if (colon && (size_t)(colon - path) + 1 < sizeof(log_device))
+    if (colon && (size_t)(colon - path) + 1 < sizeof(log_device))
         memcpy(log_device, path, (size_t)(colon - path) + 1);
     started_us = sceKernelGetSystemTimeWide();
     return 0;
