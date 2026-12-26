@@ -21,7 +21,7 @@ int playback_libria_url(const char *html, int episode, char out[VIDEO_URL_SIZE])
 int playback_url_valid(const char *url);
 int playback_media_url(const char *url);
 int playback_kodik_embed(const char *url);
-int playback_launch_native(const char *executable, const char *url, const Playback *video, int profile);
+int playback_launch_native(const char *executable, const char *url, const Playback *video, int profile, int *started);
 void playback_progress(const char *executable, Playback *video, int profile);
 int playback_toggle(const char *executable, Playback *video, int profile);
 

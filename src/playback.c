@@ -65,8 +65,9 @@ int playback_toggle(const char *executable, Playback *video, int profile)
     return 0;
 }
 
-int playback_launch_native(const char *executable, const char *url, const Playback *video, int profile)
+int playback_launch_native(const char *executable, const char *url, const Playback *video, int profile, int *started)
 {
+    *started = 0;
     int embed = playback_kodik_embed(url);
     if (!video || (!embed && !playback_media_url(url)) || video->selected < 0 || video->selected >= video->count)
         return VIDEO_SOURCE_ERROR;
@@ -97,7 +98,8 @@ int playback_launch_native(const char *executable, const char *url, const Playba
         }
         secret_clear(&hubs, sizeof(hubs));
     }
-    if (profile > 0 && result.frames && save_progress(executable, video, profile, choice, result.position,
+    *started = result.frames > 0;
+    if (profile > 0 && *started && save_progress(executable, video, profile, choice, result.position,
                                       choice->watched || result.completed)) return VIDEO_CONFIG_ERROR;
     return rc ? (via_hub ? VIDEO_HUB_ERROR : VIDEO_LAUNCH_ERROR) : VIDEO_OK;
 }

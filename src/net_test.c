@@ -437,16 +437,27 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
     return VIDEO_OK;
 }
 
-static int launch_video(const char *url, const Playback *video)
+static int launch_video(const char *url, const Playback *video, int *started)
 {
     https_api_close();
     if (power_state_begin_video() < 0) return VIDEO_LAUNCH_ERROR;
     hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
-    int result = playback_launch_native(settings.executable, url, video, active_profile_id);
+    int result = playback_launch_native(settings.executable, url, video, active_profile_id, started);
     hikari_log_sync();
     return result;
+}
+
+static int record_history(const char *token, int release, int source, int episode)
+{
+    char route[96];
+    snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
+    cJSON *root = authenticated_request("Record history", route, token, NULL, 1, API_FORM);
+    int code;
+    int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
+    cJSON_Delete(root);
+    return rc;
 }
 
 static int restore_wifi(void)
@@ -541,7 +552,7 @@ int main(int argc, char *argv[])
         int session = run_session(executable, &catalog, token, &profile);
         while (session == 0) {
             const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile,
-                                             video_choices, video_url, launch_video, restore_wifi };
+                                             video_choices, video_url, launch_video, restore_wifi, record_history };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
             https_api_close();

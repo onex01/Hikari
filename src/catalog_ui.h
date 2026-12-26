@@ -16,8 +16,9 @@ typedef struct {
     int (*profile)(const char *token, int id, Profile *result);
     int (*video_choices)(const char *token, Playback *video);
     int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
-    int (*video_launch)(const char *url, const Playback *video);
+    int (*video_launch)(const char *url, const Playback *video, int *started);
     int (*restore_wifi)(void);
+    int (*record_history)(const char *token, int release, int source, int episode);
 } CatalogActions;
 
 enum { UI_LOGOUT = 1 };

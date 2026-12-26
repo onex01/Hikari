@@ -43,7 +43,7 @@ typedef struct { int status, page, next, total; size_t selected; } Page;
 typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
-    int fullscreen, debug, video_status, confirm_logout;
+    int fullscreen, debug, video_status, confirm_logout, history_changed;
     int show_hubs, hub_selection, hub_notice, hub_mode;
     HubList hubs;
     Playback video;
@@ -661,6 +661,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     unsigned int network_frames = 0;
     uint64_t retry_wifi_at = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
+    int history_release = 0, history_source = 0, history_episode = 0;
     init_display(&view);
     for (;;) {
         if (power_state_network_changed() ||
@@ -672,6 +673,13 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             retry_wifi_at = rc < 0 ? sceKernelGetSystemTimeWide() + 5000000 : 0;
             artwork_start(settings->executable);
             stats_requested = 0;
+        }
+        if (history_release && !retry_wifi_at && !power_state_network_changed()) {
+            if (actions->record_history(token, history_release, history_source, history_episode) == 0) {
+                clear_catalog_cache();
+                if (view.list == HISTORY && !view.details) view.library = (Page){0};
+            }
+            if (!power_state_network_changed()) history_release = 0;
         }
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
                      view.tab == DISCOVER && view.more.status ? &view.more : NULL;
@@ -879,7 +887,9 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             } else if (view.details && view.detail_tab != INFO) view.detail_tab = INFO;
             else if (view.details) {
                 view.details = 0;
-                if (view.tab == LIBRARY && view.bookmark_changed) view.library = (Page){ .status = LOADING };
+                if (view.tab == LIBRARY && (view.bookmark_changed || view.history_changed))
+                    view.library = (Page){ .status = LOADING };
+                view.history_changed = 0;
             }
             else if (view.tab == DISCOVER && view.more.status) view.more = (Page){0};
             else if ((view.tab == LIBRARY || view.tab == FIND) && page->status == LOADING) {
@@ -909,7 +919,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                         view.video_status = actions->video_url(token, video, url);
                         if (view.video_status == VIDEO_OK) {
                             artwork_stop();
-                            view.video_status = actions->video_launch(url, video);
+                            int started = 0;
+                            view.video_status = actions->video_launch(url, video, &started);
+                            if (started) {
+                                history_release = video->release;
+                                history_source = video->source;
+                                history_episode = video->episode;
+                                if (view.tab == LIBRARY && view.list == HISTORY) view.history_changed = 1;
+                            }
                             playback_progress(settings->executable, video, profile->id);
                             sceGuTerm();
                             init_display(&view);
