@@ -7,12 +7,14 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://api-s.anixsekai.com; form-action 'none'; base-uri 'none'">
   <title>Токен для Hikari</title>
   <link rel="stylesheet" href="style.css">
+  <script src="vendor/qrcode.js" defer></script>
   <script src="token.js" defer></script>
 </head>
 <body>
   <main>
     <h1>Токен для Hikari</h1>
-    <p>Войдите с почтой и паролем Anixart. Браузер отправит их напрямую в API Anixart по HTTPS. GitHub Pages только отдаёт файлы страницы.</p>
+    <h2>Вход по почте</h2>
+    <p>Почта и пароль отправляются напрямую в API Anixart по HTTPS.</p>
     <form id="sign-in">
       <label for="email">Почта Anixart</label>
       <input id="email" type="email" autocomplete="username" required>
@@ -20,6 +22,37 @@
       <input id="password" type="password" autocomplete="current-password" required>
       <button id="submit" disabled>Получить token.txt</button>
     </form>
+    <h2>Яндекс, ВКонтакте, Telegram или Google</h2>
+    <p>Сначала войдите выбранным способом в приложении Anixart на Android (версия 11 или новее с поддержкой QR-входа). Затем подтвердите вход для Hikari:</p>
+    <button id="phone-start" type="button" disabled>Войти с телефона</button>
+    <div id="phone-session" hidden>
+      <p>Отсканируйте QR-код телефоном или <a id="phone-link" target="_blank" rel="noopener noreferrer">откройте ссылку в Anixart</a>, если вы на том же телефоне. В приложении введите PIN и подтвердите вход.</p>
+      <canvas id="qr" aria-label="QR-код входа в Anixart" role="img"></canvas>
+      <p>PIN: <strong id="pin"></strong></p>
+      <button id="phone-cancel" type="button">Отменить</button>
+    </div>
+    <h2>Нет аккаунта?</h2>
+    <details id="registration">
+      <summary>Зарегистрироваться по почте</summary>
+      <form id="sign-up">
+        <label for="new-login">Никнейм</label>
+        <input id="new-login" autocomplete="username" required>
+        <label for="new-email">Почта</label>
+        <input id="new-email" type="email" autocomplete="email" required>
+        <label for="new-password">Пароль</label>
+        <input id="new-password" type="password" autocomplete="new-password" required>
+        <button id="register" disabled>Получить код на почту</button>
+      </form>
+      <div id="verification" hidden>
+        <form id="verify">
+          <label for="email-code">Код из письма Anixart</label>
+          <input id="email-code" inputmode="numeric" autocomplete="one-time-code" required>
+          <button id="confirm">Подтвердить регистрацию</button>
+        </form>
+        <button id="register-cancel" type="button">Начать заново</button>
+      </div>
+    </details>
+    <p>Для регистрации через Яндекс, ВКонтакте, Telegram или Google установите <a href="https://anixart-app.com/" target="_blank" rel="noopener noreferrer">официальное приложение Anixart</a>. После регистрации используйте вход с телефона выше.</p>
     <noscript>Для входа нужно включить JavaScript.</noscript>
     <p id="status" role="status"></p>
     <a id="download" download="token.txt" hidden>Скачать token.txt</a>

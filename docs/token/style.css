@@ -16,6 +16,10 @@ form {
   gap: .5rem;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 input, button {
   box-sizing: border-box;
   font: inherit;
@@ -24,6 +28,12 @@ input, button {
 
 button {
   margin-top: .5rem;
+}
+
+#qr {
+  display: block;
+  max-width: 100%;
+  height: auto;
 }
 
 code {
