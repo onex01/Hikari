@@ -19,7 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BUFFER_SIZE = 256 * 1024, AUDIO_QUEUE = 64 * 1024, EXIT = -1, SEEK = -2 };
+enum { MP4_RANGE_BYTES = 256 * 1024, MIN_BUFFER = MP4_RANGE_BYTES, MAX_BUFFER = 1024 * 1024,
+       BUFFER_RESERVE = 5 * 1024 * 1024, AUDIO_QUEUE = 64 * 1024, EXIT = -1, SEEK = -2 };
 typedef struct {
     MediaConnection *net;
     NativeHlsPlaylist playlist;
@@ -28,6 +29,7 @@ typedef struct {
     AvcFrame frame;
     PlaybackResult *result;
     unsigned char *video, *audio, *queue, *buffer;
+    unsigned buffer_size;
     size_t queued;
     int audio_type, command;
     unsigned target, start, buttons, position;
@@ -128,9 +130,9 @@ static int enqueue(void *context, const unsigned char *bytes, size_t size)
     while (size) {
         if (stream_interrupted(p)) return -1;
         unsigned written = atomic_load(&p->written), used = written - atomic_load(&p->read);
-        if (used == BUFFER_SIZE) { sceKernelDelayThread(2000); continue; }
-        size_t index = written % BUFFER_SIZE, n = BUFFER_SIZE - index;
-        if (n > BUFFER_SIZE - used) n = BUFFER_SIZE - used;
+        if (used == p->buffer_size) { sceKernelDelayThread(2000); continue; }
+        size_t index = written % p->buffer_size, n = p->buffer_size - index;
+        if (n > p->buffer_size - used) n = p->buffer_size - used;
         if (n > size) n = size;
         memcpy(p->buffer + index, bytes, n);
         if (used + n > atomic_load(&p->peak)) atomic_store(&p->peak, used + n);
@@ -413,7 +415,7 @@ static int run_hls(Player *p)
             sceKernelDelayThread(2000);
             continue;
         }
-        unsigned index = read % BUFFER_SIZE, n = BUFFER_SIZE - index;
+        unsigned index = read % p->buffer_size, n = p->buffer_size - index;
         if (n > available) n = available;
         if (n > 4096) n = 4096;
         int status = native_ts_consume(&p->ts, p->buffer + index, n);
@@ -446,10 +448,10 @@ static int read_mp4(void *context, unsigned char *data, int size)
     if (controls(p)) return AVERROR_EXIT;
     if (r->total && r->offset >= r->total) return AVERROR_EOF;
     if (r->offset < r->start || r->offset >= r->start + r->size) {
-        HttpRange range = {r->offset, r->offset + BUFFER_SIZE - 1};
+        HttpRange range = {r->offset, r->offset + MP4_RANGE_BYTES - 1};
         char *cursor = (char *)p->buffer;
         HttpResponse response;
-        if (https_media_get(p->net, r->url, collect, &cursor, BUFFER_SIZE, &range, &response) ||
+        if (https_media_get(p->net, r->url, collect, &cursor, MP4_RANGE_BYTES, &range, &response) ||
             response.total > INT64_MAX ||
             (r->total && r->total != response.total)) return AVERROR(EIO);
         r->total = response.total;
@@ -621,7 +623,8 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     p->video = malloc(VIDEO_LIMIT);
     p->audio = malloc(AUDIO_LIMIT);
     p->queue = malloc(AUDIO_QUEUE);
-    p->buffer = malloc(BUFFER_SIZE);
+    p->buffer_size = MIN_BUFFER;
+    p->buffer = malloc(p->buffer_size);
     p->frame.packet = memalign(64, VIDEO_LIMIT + 64);
     int rc = -1;
     if (p->net) https_media_set_interrupt(p->net, network_controls, p);
@@ -651,6 +654,19 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
         p->last_pts = p->clock = p->audio_time = 0;
         p->codec = decoder_create();
         if (!p->codec) break;
+        if (!mp4 && p->buffer_size == MIN_BUFFER) {
+            HeapStats heap = diagnostics_heap(0);
+            /* Leave room for playback's lazy codec allocations. Keep ring sizes powers of two. */
+            for (unsigned capacity = MAX_BUFFER; capacity > MIN_BUFFER; capacity /= 2) {
+                if (heap.used + BUFFER_RESERVE + capacity > heap.reserved) continue;
+                unsigned char *larger = realloc(p->buffer, capacity);
+                if (!larger) continue;
+                p->buffer = larger;
+                p->buffer_size = capacity;
+                break;
+            }
+            hikari_log("HLS buffer: %u KiB; playback starts as data arrives", p->buffer_size / 1024);
+        }
         p->started = now();
         rc = mp4 ? run_mp4(p, url) : run_hls(p);
         if (!rc) {
@@ -692,7 +708,7 @@ done:
                (unsigned)(p->decode_us / 1000), (unsigned)(p->audio_us / 1000),
                (unsigned)(p->convert_us / 1000), (unsigned)(p->display_us / 1000));
     hikari_log("Playback rc=%d frames=%u audio=%u position=%u ring=%u/%u heap_peak=%u free=%u cpu=%d",
-               rc, result->frames, result->audio_frames, result->position, atomic_load(&p->peak), BUFFER_SIZE,
+                rc, result->frames, result->audio_frames, result->position, atomic_load(&p->peak), p->buffer_size,
                (unsigned)diagnostics_heap(0).peak, (unsigned)sceKernelTotalFreeMemSize(), scePowerGetCpuClockFrequencyInt());
     https_media_destroy(p->net);
     if (p->playlist.body) free(p->playlist.body - 8);
