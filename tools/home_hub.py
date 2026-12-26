@@ -11,6 +11,7 @@ import secrets
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,6 +24,8 @@ LIBRIA_CDN = re.compile(r"cache(?:-cloud[0-9]+)?\.libria\.fun\Z")
 JOB_PATH = re.compile(r"/jobs/([0-9a-f]{32})/(index\.m3u8|segment[0-9]{5}\.ts)\Z")
 MAX_BYTES = 256 * 1024 * 1024
 JOB_TIMEOUT = 570
+VERSION = (Path(__file__).with_name("VERSION") if getattr(sys, "frozen", False) else
+           Path(__file__).resolve().parent.parent / "VERSION")
 
 
 def valid_source(source):
@@ -37,9 +40,10 @@ def valid_source(source):
 
 
 class Hub:
-    def __init__(self, directory, key):
+    def __init__(self, directory, key, encode):
         self.directory = directory
         self.key = key
+        self.encode = encode
         self.lock = threading.Lock()
         self.jobs = {}
         self.active = None
@@ -70,7 +74,7 @@ class Hub:
 
     def transcode(self, identity, source):
         directory = self.directory / identity
-        args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        args = ["-nostdin", "-hide_banner", "-loglevel", "quiet",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
@@ -80,21 +84,19 @@ class Hub:
                 "-b:v", "450k", "-maxrate", "600k", "-bufsize", "1200k",
                 "-c:a", "aac", "-profile:a", "aac_low", "-ac", "2", "-ar", "44100", "-b:a", "96k",
                 "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_type", "mpegts",
-                "-hls_segment_filename", "segment%05d.ts", "index.m3u8"]
+                "-hls_segment_filename", str(directory / "segment%05d.ts"), str(directory / "index.m3u8")]
         ready = False
         try:
-            with subprocess.Popen(args, cwd=directory, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL) as process:
-                deadline = time.monotonic() + JOB_TIMEOUT
-                while process.poll() is None:
-                    if (self.stopping.wait(0.25) or time.monotonic() >= deadline
-                            or sum(path.stat().st_size for path in directory.iterdir()) >= MAX_BYTES):
-                        process.kill()
-                        break
-                playlist = directory / "index.m3u8"
-                ready = (process.wait() == 0 and playlist.is_file()
-                         and playlist.stat().st_size <= 128 * 1024
-                         and sum(path.stat().st_size for path in directory.iterdir()) <= MAX_BYTES)
+            deadline = time.monotonic() + JOB_TIMEOUT
+
+            def should_stop():
+                return (self.stopping.wait(0.25) or time.monotonic() >= deadline
+                        or sum(path.stat().st_size for path in directory.iterdir()) >= MAX_BYTES)
+
+            encoded = self.encode(args, should_stop)
+            playlist = directory / "index.m3u8"
+            ready = (encoded and playlist.is_file() and playlist.stat().st_size <= 128 * 1024
+                     and sum(path.stat().st_size for path in directory.iterdir()) <= MAX_BYTES)
         except OSError:
             pass
         finally:
@@ -182,47 +184,95 @@ class Server(ThreadingHTTPServer):
         return connection, address
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True, type=ipaddress.IPv4Address, help="private LAN IPv4 of this PC/phone")
-    parser.add_argument("--state", default=Path.home() / ".hikari-hub", type=Path)
-    args = parser.parse_args()
-    if not any(args.host in network for network in LAN):
-        parser.error("--host must be an RFC 1918 LAN address")
-    if not shutil.which("ffmpeg") or not shutil.which("openssl"):
-        parser.error("FFmpeg and OpenSSL are required")
-    os.umask(0o077)
-    args.state.mkdir(parents=True, exist_ok=True)
-    config = args.state / "home-hub.txt"
-    certificate = args.state / "home-hub.pem"
-    private_key = args.state / "server-key.pem"
-    host = str(args.host)
+def prepare_pairing(state, host, issue_certificate):
+    if not any(ipaddress.IPv4Address(host) in network for network in LAN):
+        raise ValueError("Use a private LAN IPv4 address (RFC 1918).")
+    state.mkdir(parents=True, exist_ok=True)
+    config = state / "home-hub.txt"
+    certificate = state / "home-hub.pem"
+    private_key = state / "server-key.pem"
     if not config.exists():
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
-                        "-subj", f"/CN={host}", "-addext", f"subjectAltName=DNS:{host},IP:{host}",
-                        "-keyout", private_key, "-out", certificate], check=True, stderr=subprocess.DEVNULL)
+        issue_certificate(host, certificate, private_key)
         config.write_text(f"{host} {secrets.token_hex(32)}\n", encoding="ascii")
     saved_host, key = config.read_text(encoding="ascii").split()
     if saved_host != host:
-        parser.error("use the original LAN address or a new --state directory")
+        raise ValueError("Use the original LAN address or a new state directory for pairing.")
     if not re.fullmatch(r"[0-9a-f]{64}", key):
-        parser.error("invalid pairing key in home-hub.txt")
+        raise ValueError("Invalid pairing key in home-hub.txt.")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, private_key)
-    with tempfile.TemporaryDirectory(prefix="jobs-", dir=args.state) as directory, Server((host, 8443), Handler) as server:
-        server.hub = Hub(Path(directory), key.encode("ascii"))
+    return key.encode("ascii"), context
+
+
+def serve(state, host, pairing, encode, stop):
+    key, context = pairing
+    with tempfile.TemporaryDirectory(prefix="jobs-", dir=state) as directory, Server((host, 8443), Handler) as server:
+        server.hub = Hub(Path(directory), key, encode)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         print(f"Home hub listening on https://{host}:8443", flush=True)
-        print(f"Copy {config} and {certificate} to Hikari/config/ on PSP.", flush=True)
+        server.timeout = 0.5
         try:
-            server.serve_forever()
+            while not stop():
+                server.handle_request()
         except KeyboardInterrupt:
             pass
         finally:
             server.hub.stopping.set()
             if server.hub.worker:
                 server.hub.worker.join()
+
+
+def openssl_certificate(host, certificate, private_key):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
+                    "-subj", f"/CN={host}", "-addext", f"subjectAltName=DNS:{host},IP:{host}",
+                    "-keyout", private_key, "-out", certificate], check=True, stderr=subprocess.DEVNULL)
+
+
+def process_encoder(ffmpeg, ca_file=None):
+    def encode(args, should_stop):
+        command = [ffmpeg, *args]
+        if ca_file:
+            command[1:1] = ["-ca_file", ca_file]
+        # PyInstaller changes the library search path; external FFmpeg needs the system one.
+        env = os.environ.copy()
+        if ca_file:
+            env["SSL_CERT_FILE"] = ca_file
+        if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+            original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original is None:
+                env.pop("LD_LIBRARY_PATH", None)
+            else:
+                env["LD_LIBRARY_PATH"] = original
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=env,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            try:
+                while process.poll() is None:
+                    if should_stop():
+                        return False
+                return process.returncode == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    return encode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True, type=ipaddress.IPv4Address, help="private LAN IPv4 of this PC/phone")
+    parser.add_argument("--state", default=Path.home() / ".hikari-hub", type=Path)
+    args = parser.parse_args()
+    if not shutil.which("ffmpeg") or not shutil.which("openssl"):
+        parser.error("FFmpeg and OpenSSL are required")
+    os.umask(0o077)
+    host = str(args.host)
+    try:
+        pairing = prepare_pairing(args.state, host, openssl_certificate)
+        print(f"Copy home-hub.txt and home-hub.pem from {args.state} to Hikari/config/ on PSP.", flush=True)
+        serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Home hub: {error}\n")
 
 
 if __name__ == "__main__":

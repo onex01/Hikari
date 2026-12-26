@@ -1,0 +1,5 @@
+pyinstaller==6.22.3
+cryptography==51.0.1
+certifi==2026.11.20
+imageio-ffmpeg==0.6.0; sys_platform == "win32"
+imageio-ffmpeg==0.8.2; sys_platform == "linux"

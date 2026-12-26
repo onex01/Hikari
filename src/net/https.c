@@ -258,7 +258,7 @@ static int request_https(const char *host, const char *path, const char *form, i
                   kind == SEARCH_JSON ? "API-Version: v2\r\n" : "");
     int request_length = snprintf(request, sizeof(request),
          "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
-         "Accept-Encoding: identity\r\nUser-Agent: Hikari/0.3.0 (PSP)\r\n"
+         "Accept-Encoding: identity\r\nUser-Agent: Hikari/" HIKARI_VERSION " (PSP)\r\n"
         "Connection: close\r\n%s\r\n%s", form != NULL ? "POST" : "GET", path,
           host, kind == IMAGE ? "image/jpeg" : kind == PROVIDER_PAGE ? "text/html" : "application/json",
           content_headers, form != NULL ? form : "");
@@ -439,7 +439,7 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
             strcpy(media->host, host);
         }
         int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s%s\r\n"
-                         "User-Agent: Hikari/0.3.0 (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
+                         "User-Agent: Hikari/" HIKARI_VERSION " (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
                          "Connection: keep-alive\r\n%s\r\n", path, host, media->hub_host ? ":8443" : "", range_header);
         if (n < 0 || n >= (int)sizeof(request)) return -1;
         media->connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;

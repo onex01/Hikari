@@ -20,7 +20,6 @@ PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
 PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
-#define HIKARI_VERSION "0.3.0"
 static Settings settings;
 static int active_profile_id;
 

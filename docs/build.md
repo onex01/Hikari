@@ -77,6 +77,32 @@ OSK со штатным завершением, HTTP 200 / API `code:0` для �
 и сохранённый журнал. Зафиксированный пик выделений cJSON — 662 131 байт.
 Замер не включает HTTP-буфер, TLS и остальные структуры приложения.
 Журнал PSP для `dev.3` подтверждает чтение сохранённого токена, получение
-каталога и запросы к спискам. Для текущей `0.3.0` дополнительно проверяются
+каталога и запросы к спискам. Для текущей `0.4.0` дополнительно проверяются
 выбор плейлиста Libria, разбор HLS и очистка локальной сессии. Воспроизведение
 на устройстве не входит в хостовые тесты.
+
+## Сборка домашнего хаба
+
+Для Windows x86-64 и Linux x86-64 запустите на целевой ОС с Python 3.12 или 3.13:
+
+```sh
+python -m pip install -r tools/hub-requirements.txt
+python tools/build-hub-desktop.py
+```
+
+Результат — один исполняемый файл в `build/hub/` со встроенным FFmpeg.
+Для Linux нужна версия glibc не ниже версии в среде сборки.
+Для Android нужны JDK 17, Android SDK Platform 36, Gradle 8.14.x и Python 3.13
+для сборки Chaquopy:
+
+```sh
+sh tools/build-hub-android.sh
+```
+
+Скрипт проверяет контрольную сумму FFmpegKit и копирует APK в `build/hub/`.
+APK подписан отладочным ключом Android SDK; для обновляемого публичного
+выпуска нужен постоянный ключ релиза. Android использует
+[FFmpegKit 7.1.7](https://github.com/ffmpegkit-maintained/ffmpeg/tree/v7.1.7-lts-android),
+а Windows/Linux — [FFmpeg из imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg).
+Исходники и параметры сборки доступны у поставщиков [двоичных сборок Linux](https://github.com/BtbN/FFmpeg-Builds)
+и [Windows](https://www.gyan.dev/ffmpeg/builds/).

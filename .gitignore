@@ -1,6 +1,9 @@
 # Local builds and SDK
 /build/
 /pspdev/
+/tools/hub-android/.gradle/
+/tools/hub-android/build/
+__pycache__/
 hikari.log
 
 # Local credentials

@@ -10,7 +10,8 @@ INCDIR := $(FFMPEG) $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 
 BUILD_PRX := 1
 PSP_LARGE_MEMORY := 0
-CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_WIFI_PROFILE=$(WIFI_PROFILE)
+HIKARI_VERSION := $(strip $(file < ../../VERSION))
+CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_WIFI_PROFILE=$(WIFI_PROFILE) -DHIKARI_VERSION='"$(HIKARI_VERSION)"'
 MEDIA_CERTS := ../../assets/certs/gts-root-r4.pem ../../assets/certs/globalsign-root-ca.pem
 ASFLAGS := -DHIKARI_GTS_CA_PEM='"$(word 1,$(MEDIA_CERTS))"' -DHIKARI_GLOBALSIGN_CA_PEM='"$(word 2,$(MEDIA_CERTS))"'  -DHIKARI_API_CA_PEM='"$(CERTIFICATE)"'
 # mbedTLS 2.28 calls time() to check X.509 validity. Supply Hikari's UTC clock.
@@ -19,7 +20,7 @@ LIBS := $(FFMPEG)/libavformat/libavformat.a $(FFMPEG)/libavcodec/libavcodec.a $(
         -lpspwlan -lpsprtc -lpspgu -lfreetype -lpng -lz -lbz2 -lturbojpeg -lpsppower -lpspaudio -lpspaudiocodec -Wl,--whole-archive -lpsputility -lpspnet_inet -Wl,--no-whole-archive
 
 EXTRA_TARGETS := EBOOT.PBP
-PSP_EBOOT_TITLE := Hikari 0.3.0
+PSP_EBOOT_TITLE := Hikari $(HIKARI_VERSION)
 PSP_EBOOT_ICON := ../../assets/branding/ICON0.PNG
 EXTRA_CLEAN := $(OBJS:.o=.d)
 
@@ -36,7 +37,7 @@ INCDIR += $(PSPDEV)/psp/include/freetype2
 include $(PSPSDK)/lib/build.mak
 
 $(TARGET).elf: $(FFMPEG)/libavformat/libavformat.a $(FFMPEG)/libavcodec/libavcodec.a $(FFMPEG)/libavutil/libavutil.a
-$(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk
+$(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk ../../VERSION
 api_ca.o: $(CERTIFICATE) $(MEDIA_CERTS)
 ui_font_data.o: ../../assets/fonts/DejaVuSans.ttf ../../assets/fonts/Symbola-ui.ttf ../../assets/fonts/Droid-ui.ttf
 $(PSP_EBOOT): $(PSP_EBOOT_ICON)
