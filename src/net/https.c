@@ -1,6 +1,7 @@
 #include "https.h"
 #include "native_hls.h"
 #include "log.h"
+#include "power_state.h"
 #include <stdlib.h>
 #include <stdatomic.h>
 #include "diagnostics.h"
@@ -47,6 +48,7 @@ typedef struct {
 
 static int interrupted(Connection *connection)
 {
+    if (power_state_network_changed()) return 1;
     if (!atomic_load(&connection->cancelled) && connection->interrupt &&
         connection->interrupt(connection->interrupt_context)) atomic_store(&connection->cancelled, 1);
     return atomic_load(&connection->cancelled);

@@ -4,6 +4,7 @@
 #include "native_codec.h"
 #include "diagnostics.h"
 #include "log.h"
+#include "power_state.h"
 #include "ui_font.h"
 #include <libavformat/avformat.h>
 #include <libavutil/log.h>
@@ -73,6 +74,7 @@ static void present(Player *p, int paused)
 
 static int controls(Player *p)
 {
+    if (power_state_video_interrupted()) return p->command = EXIT;
     SceCtrlData pad;
     if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) return 0;
     unsigned pressed = pad.Buttons & ~p->buttons;
@@ -97,6 +99,7 @@ static int controls(Player *p)
         if (p->picture_ready) present(p, 1);
         do {
             sceKernelDelayThread(16000);
+            if (power_state_video_interrupted()) return p->command = EXIT;
             if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) continue;
             pressed = pad.Buttons & ~p->buttons;
             p->buttons = pad.Buttons;
@@ -113,11 +116,17 @@ static int network_controls(void *context)
     return controls(context);
 }
 
+static int stream_interrupted(void *context)
+{
+    Player *p = context;
+    return atomic_load(&p->stop) || power_state_video_interrupted();
+}
+
 static int enqueue(void *context, const unsigned char *bytes, size_t size)
 {
     Player *p = context;
     while (size) {
-        if (atomic_load(&p->stop)) return -1;
+        if (stream_interrupted(p)) return -1;
         unsigned written = atomic_load(&p->written), used = written - atomic_load(&p->read);
         if (used == BUFFER_SIZE) { sceKernelDelayThread(2000); continue; }
         size_t index = written % BUFFER_SIZE, n = BUFFER_SIZE - index;
@@ -142,7 +151,7 @@ static int download(SceSize size, void *argument)
     unsigned ms, position = p->start;
     char *playlist_buffer = p->playlist.growing ? malloc(PLAYLIST_LIMIT + 1) : NULL;
     int rc = 0;
-    while (!atomic_load(&p->stop)) {
+    while (!stream_interrupted(p)) {
         rc = native_hls_next(&p->playlist, url, &ms);
         if (!rc && p->playlist.growing) {
             char base[VIDEO_URL_SIZE];
@@ -168,7 +177,7 @@ static int download(SceSize size, void *argument)
                                  received ? &range : NULL, &response);
             p->bytes_received += atomic_load(&p->written) - start - received;
             if (!rc && response.length) break;
-            if (atomic_load(&p->stop)) break;
+            if (stream_interrupted(p)) break;
             hikari_log("Segment retry %d offset=%u", retry + 1, received);
             rc = -1;
         }
@@ -197,7 +206,7 @@ static int open_playlist(Player *p, const char *url, char *buffer, unsigned mini
         char *cursor = buffer;
         HttpResponse response;
         if (https_media_get(p->net, path, collect, &cursor, PLAYLIST_LIMIT, NULL, &response)) {
-            if (!p->hub || response.status != 503 || now() >= deadline || atomic_load(&p->stop)) return -1;
+            if (!p->hub || response.status != 503 || now() >= deadline || stream_interrupted(p)) return -1;
             sceKernelDelayThread(500000);
             continue;
         }
@@ -209,7 +218,7 @@ static int open_playlist(Player *p, const char *url, char *buffer, unsigned mini
             if (!p->hub && rc == HLS_UNSUPPORTED) p->needs_hub = 1;
             if (rc) return -1;
             if (next.growing && next.duration <= minimum) {
-                if (now() >= deadline || atomic_load(&p->stop)) return -1;
+                if (now() >= deadline || stream_interrupted(p)) return -1;
                 sceKernelDelayThread(500000);
                 continue;
             }
@@ -238,6 +247,7 @@ static int play_audio(Player *p, uint64_t until)
         p->audio_time = (p->first_audio_pts - p->first_pts) * 100 / 9;
     size_t used = 0;
     while (used < p->queued && p->audio_time <= until) {
+        if (power_state_video_interrupted()) return p->command = EXIT;
         const unsigned char *a = p->queue + used;
         size_t left = p->queued - used, size, skip = 0;
         int mp3 = p->audio_type != 15, rate;
@@ -377,7 +387,7 @@ static int sample(void *context, int type, const unsigned char *data, size_t siz
 
 static int run_hls(Player *p)
 {
-    https_media_set_interrupt(p->net, NULL, NULL);
+    https_media_set_interrupt(p->net, stream_interrupted, p);
     p->start = p->position = native_hls_seek(&p->playlist, p->target);
     native_ts_init(&p->ts, p->video, p->audio, sample, p);
     atomic_store(&p->read, 0);
@@ -665,7 +675,11 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     result->completed = !rc && !p->command && result->frames > 0;
     if (!result->frames && p->command != EXIT) rc = -1;
 done:
-    if (hub && p->net && p->hub_path[0]) https_hub_release(p->net, hub->key, p->hub_path, p->hub_viewer);
+    if (power_state_video_interrupted()) {
+        hikari_log("Playback stopped for suspend at %u s", result->position);
+        p->command = EXIT;
+        result->completed = 0;
+    } else if (hub && p->net && p->hub_path[0]) https_hub_release(p->net, hub->key, p->hub_path, p->hub_viewer);
     result->duration = atomic_load(&p->duration);
     if (p->command == EXIT) rc = 0;
     else if (p->needs_hub) rc = NATIVE_NEEDS_HUB;

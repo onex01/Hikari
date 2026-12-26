@@ -1,6 +1,7 @@
 /* Wi-Fi, socket, NTP and ARK RNG code adapted from YMPSP (see licenses/YMPSP-MIT.txt). */
 #include "psp_net.h"
 #include "log.h"
+#include "power_state.h"
 
 #include <errno.h>
 #include <string.h>
@@ -180,13 +181,14 @@ int psp_net_wait(int fd, short events, uint64_t deadline_us)
         uint64_t now = sceKernelGetSystemTimeWide();
         if (now >= deadline_us)
             return -ETIMEDOUT;
-        int rc = sceNetInetPoll(&poll_fd, 1, (int)((deadline_us - now + 999) / 1000));
+        if (power_state_network_changed() || power_state_video_interrupted()) return -EINTR;
+        uint64_t remaining_ms = (deadline_us - now + 999) / 1000;
+        int rc = sceNetInetPoll(&poll_fd, 1, remaining_ms > 100 ? 100 : (int)remaining_ms);
         if (rc > 0) {
             /* A hangup/error still wakes the caller to collect EOF/socket error. */
             return (poll_fd.revents & SCE_NET_INET_POLLNVAL) ? -EBADF : 0;
         }
-        if (rc == 0)
-            return -ETIMEDOUT;
+        if (rc == 0) continue;
         int error = sceNetInetGetErrno();
         if (error != EINTR)
             return -error;

@@ -17,6 +17,7 @@ typedef struct {
     int (*video_choices)(const char *token, Playback *video);
     int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
     int (*video_launch)(const char *url, const Playback *video);
+    int (*restore_wifi)(void);
 } CatalogActions;
 
 enum { UI_LOGOUT = 1 };

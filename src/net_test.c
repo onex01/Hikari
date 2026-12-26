@@ -6,6 +6,7 @@
 #include "osk.h"
 #include "artwork.h"
 #include "diagnostics.h"
+#include "power_state.h"
 #include <limits.h>
 
 #include <stdarg.h>
@@ -22,6 +23,7 @@ PSP_HEAP_SIZE_KB(12288);
 
 static Settings settings;
 static int active_profile_id;
+static int wifi_profile, wifi_active;
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -49,6 +51,7 @@ static int exit_thread(SceSize args, void *argp)
     (void)args;
     (void)argp;
     SceUID callback = sceKernelCreateCallback("Hikari Exit", exit_callback, NULL);
+    power_state_register();
     if (callback >= 0 && sceKernelRegisterExitCallback(callback) >= 0)
         sceKernelSleepThreadCB();
     return 0;
@@ -418,10 +421,28 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
 static int launch_video(const char *url, const Playback *video)
 {
     https_api_close();
+    if (power_state_begin_video() < 0) return VIDEO_LAUNCH_ERROR;
     hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
-    return playback_launch_native(settings.executable, url, video, active_profile_id);
+    int result = playback_launch_native(settings.executable, url, video, active_profile_id);
+    hikari_log_sync();
+    power_state_end_video();
+    return result;
+}
+
+static int restore_wifi(void)
+{
+    https_api_close();
+    if (wifi_active) psp_net_stop();
+    const char *stage;
+    power_state_acknowledge_network();
+    int rc = psp_net_start(wifi_profile, &wifi_profile, &stage);
+    wifi_active = rc >= 0;
+    if (rc < 0) report("Wi-Fi restore: %s: 0x%08X", stage, (unsigned)rc);
+    else report("Wi-Fi restored (GOT_IP), profile %d", wifi_profile);
+    if (!wifi_profile) wifi_profile = HIKARI_WIFI_PROFILE;
+    return rc;
 }
 
 static int run_session(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)
@@ -495,11 +516,13 @@ int main(int argc, char *argv[])
         if (selected_profile == 0 && (unsigned int)rc == PSP_NETPARAM_ERROR_BAD_NETCONF)
             report("Create a profile in Network Settings / Infrastructure.");
     } else {
+        wifi_active = 1;
+        wifi_profile = selected_profile;
         report("Wi-Fi connected (GOT_IP)");
         int session = run_session(executable, &catalog, token, &profile);
         while (session == 0) {
             const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile,
-                                             video_choices, video_url, launch_video };
+                                             video_choices, video_url, launch_video, restore_wifi };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
             https_api_close();
@@ -514,7 +537,7 @@ int main(int argc, char *argv[])
             session = load_catalog(executable, &catalog, token, &profile);
         }
         https_api_close();
-        psp_net_stop();
+        if (wifi_active) psp_net_stop();
     }
 
     secret_clear(token, sizeof(token));

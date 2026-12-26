@@ -5,6 +5,7 @@
 #include "osk.h"
 #include "home_hubs.h"
 #include "https.h"
+#include "power_state.h"
 #include "ui_font.h"
 
 #include <pspctrl.h>
@@ -568,9 +569,20 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     const Release *items[CATALOG_LIMIT];
     unsigned int previous = 0xffffffffu;
     unsigned int network_frames = 0;
+    uint64_t retry_wifi_at = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
     init_display(&view);
     for (;;) {
+        if (power_state_network_changed() ||
+            (retry_wifi_at && sceKernelGetSystemTimeWide() >= retry_wifi_at)) {
+            atomic_store(&fetch.cancelled, 1);
+            finish_fetch();
+            artwork_stop();
+            int rc = actions->restore_wifi();
+            retry_wifi_at = rc < 0 ? sceKernelGetSystemTimeWide() + 5000000 : 0;
+            artwork_start(settings->executable);
+            stats_requested = 0;
+        }
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
                      view.tab == DISCOVER && view.more.status ? &view.more : NULL;
         Catalog *remote = view.tab == LIBRARY ? &library : view.tab == FIND ? &search_results : &more_results;
@@ -606,7 +618,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 finish_fetch();
             }
         }
-        if (fetch.thread < 0) {
+        if (fetch.thread < 0 && !retry_wifi_at) {
             if (page && page->status == LOADING) {
                 if (start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
             } else if (view.details && view.detail_status == LOADING) {
@@ -621,7 +633,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
-        if (fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
+        if (!retry_wifi_at && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
             view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
             artwork_request("", 0);
             render(&view, profile, version, items, count, *selected, page, source);
@@ -630,7 +642,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             view.video.selected = 0;
             view.video_status = LOADED;
         }
-        if (fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
+        if (!retry_wifi_at && fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
             render(&view, profile, version, items, count, *selected, page, source);
             view.comment_count = actions->comments(token, view.video.release, view.comment_page,
                 view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
@@ -655,6 +667,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
+            if (power_state_network_changed() ||
+                (retry_wifi_at && sceKernelGetSystemTimeWide() >= retry_wifi_at)) {
+                pressed = 0;
+                break;
+            }
             if (!pressed && fetch.thread >= 0 && atomic_load(&fetch.done)) break;
             if (!pressed && (artwork_poll() || (view.debug && ++idle_frames >= 20))) {
                 idle_frames = 0;
