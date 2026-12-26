@@ -1,3 +1,25 @@
+diff --git a/cmake/CheckPspHotSymbolSizes.cmake b/cmake/CheckPspHotSymbolSizes.cmake
+index f1a144f..908e4b8 100644
+--- a/cmake/CheckPspHotSymbolSizes.cmake
++++ b/cmake/CheckPspHotSymbolSizes.cmake
+@@ -1,3 +1,4 @@
++cmake_policy(SET CMP0057 NEW)
+ if(NOT DEFINED PSP_NM OR NOT DEFINED PSP_ELF)
+     message(FATAL_ERROR
+         "CheckPspHotSymbolSizes requires PSP_NM and PSP_ELF")
+diff --git a/cmake/TilefinchTargets.cmake b/cmake/TilefinchTargets.cmake
+index 0dd0c86..7f95d2a 100644
+--- a/cmake/TilefinchTargets.cmake
++++ b/cmake/TilefinchTargets.cmake
+@@ -686,7 +686,7 @@ if(PSP)
+                 psp-browser-script PRIVATE TILEFINCH_HAVE_PSP_VOICE=1)
+             target_link_libraries(
+                 psp-browser-script PRIVATE
+-                tilefinch_voice_frontend pspaudio)
++                tilefinch_voice_frontend -Wl,--whole-archive pspaudio -Wl,--no-whole-archive)
+             add_custom_target(tilefinch-voice-component-stage
+                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                     "${TILEFINCH_VOICE_COMPONENT_PRX}"
 diff --git a/src/platform.c b/src/platform.c
 index 2ad1f24..fdb42b3 100644
 --- a/src/platform.c
