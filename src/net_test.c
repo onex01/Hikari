@@ -404,6 +404,10 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
         } else free(body);
         return VIDEO_SOURCE_ERROR;
     }
+    if (playback_kodik_embed(provider)) {
+        strcpy(url, provider);
+        return VIDEO_OK;
+    }
     if (!playback_media_url(provider)) return VIDEO_SOURCE_ERROR;
     strcpy(url, provider);
     return VIDEO_OK;

@@ -126,7 +126,7 @@ static int variant_priority(const char *attributes)
     return VARIANT_UNKNOWN;
 }
 
-int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char variant[VIDEO_URL_SIZE])
+static int parse(NativeHlsPlaylist *list, const char *url, char *body, char variant[VIDEO_URL_SIZE], int hub)
 {
     if (!playback_url_valid(url) || strncmp(body, "#EXTM3U", 7)) return -1;
     *list = (NativeHlsPlaylist){0};
@@ -148,7 +148,7 @@ int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char 
     list->end = end = write;
     list->body = list->cursor = body + 8;
     unsigned long best = ULONG_MAX, bandwidth = 0;
-    int vod = 0, unsupported = 0, priority = VARIANT_UNKNOWN, best_priority = INT_MAX;
+    int vod = 0, event = 0, unsupported = 0, priority = VARIANT_UNKNOWN, best_priority = INT_MAX;
     for (char *p = list->body; p < end; p += strlen(p) + 1) {
         if (!*p) continue;
         if (!strncmp(p, "#EXT-X-STREAM-INF:", 18)) {
@@ -168,11 +168,13 @@ int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char 
             }
             bandwidth = 0;
         } else if (!strcmp(p, "#EXT-X-ENDLIST")) vod = 1;
+        else if (!strcmp(p, "#EXT-X-PLAYLIST-TYPE:EVENT")) event = 1;
         else if (!strncmp(p, "#EXT-X-MAP:", 11) || !strncmp(p, "#EXT-X-BYTERANGE:", 17)) unsupported = 1;
         else if (!strncmp(p, "#EXT-X-KEY:", 11) && strcmp(p + 11, "METHOD=NONE")) return -1;
     }
     if (*variant) return 1;
-    if (!vod) return -1;
+    if (!vod && !(hub && event)) return -1;
+    list->growing = !vod;
     if (unsupported) return HLS_UNSUPPORTED;
     unsigned ms;
     char segment[VIDEO_URL_SIZE];
@@ -183,6 +185,16 @@ int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char 
     }
     list->cursor = list->body;
     return rc || !list->duration ? -1 : 0;
+}
+
+int native_hls_parse(NativeHlsPlaylist *list, const char *url, char *body, char variant[VIDEO_URL_SIZE])
+{
+    return parse(list, url, body, variant, 0);
+}
+
+int native_hls_parse_hub(NativeHlsPlaylist *list, const char *url, char *body, char variant[VIDEO_URL_SIZE])
+{
+    return parse(list, url, body, variant, 1);
 }
 
 unsigned native_hls_seek(NativeHlsPlaylist *list, unsigned target)

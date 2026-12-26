@@ -4,6 +4,7 @@
 #include "native_hls.h"
 #include "native_ts.h"
 #include "native_avc.h"
+#include "home_hubs.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -258,6 +259,8 @@ static void video_tests(void)
     assert(playback_libria_url(page, 99, url) == -1);
     assert(!playback_url_valid("https://user@cache.libria.fun/file.m3u8"));
     assert(!playback_media_url("https://cache.libria.fun/page?file=.m3u8"));
+    assert(playback_kodik_embed("https://kodikplayer.com/seria/123/abc/720p"));
+    assert(!playback_kodik_embed("https://kodikplayer.com.example/seria/123"));
 
     NativeHlsPlaylist list;
     char master[] = "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=600000\r\nhi.m3u8\r\n"
@@ -299,9 +302,47 @@ static void video_tests(void)
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", encrypted, url) < 0);
     char fragmented[] = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:3,\na.m4s\n#EXT-X-ENDLIST\n";
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", fragmented, url) == HLS_UNSUPPORTED);
+    const char growing[] = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n";
+    char event[sizeof(growing)];
+    memcpy(event, growing, sizeof(event));
+    assert(native_hls_parse(&list, "https://cdn.example/main.m3u8", event, url) < 0);
+    memcpy(event, growing, sizeof(event));
+    assert(!native_hls_parse_hub(&list, "https://cdn.example/main.m3u8", event, url));
+    assert(list.growing && list.duration == 4000 && native_hls_seek(&list, 2000) == 2000);
+    assert(native_hls_next(&list, url, &ms) == 1 && !strcmp(url, "https://cdn.example/b.ts"));
     char empty[] = "#EXTM3U";
     assert(native_hls_parse(&list, "https://cdn.example/path/main.m3u8", empty, url) < 0);
 
+}
+
+static void hub_settings_tests(void)
+{
+    char folder[] = "/tmp/hikari-hubs-XXXXXX";
+    assert(mkdtemp(folder));
+    char executable[128], path[128];
+    snprintf(executable, sizeof(executable), "%s/EBOOT.PBP", folder);
+    HubList saved = {0}, read;
+    assert(!home_hubs_load(executable, &read) && !read.count);
+    assert(!home_hub_address("192.168.001.5") && !home_hub_address("8.8.8.8"));
+    strcpy(saved.entries[0].host, "192.168.1.154");
+    memset(saved.entries[0].key, 'a', 64);
+    saved.count = 1;
+    assert(!home_hubs_save(executable, &saved));
+    assert(!home_hubs_load(executable, &read) && read.count == 1 && !read.entries[0].fingerprint[0]);
+    strcpy(saved.entries[1].host, "10.0.0.5");
+    memset(saved.entries[1].key, 'b', 64);
+    memset(saved.entries[1].fingerprint, 'c', 64);
+    saved.count = 2;
+    assert(!home_hubs_save(executable, &saved));
+    assert(!home_hubs_load(executable, &read) && read.count == 2 &&
+           !strcmp(read.entries[1].fingerprint, saved.entries[1].fingerprint));
+    saved.count = 0;
+    assert(!home_hubs_save(executable, &saved));
+    assert(!home_hubs_load(executable, &read) && !read.count);
+    snprintf(path, sizeof(path), "%s/config/home-hubs.txt", folder);
+    assert(!unlink(path));
+    snprintf(path, sizeof(path), "%s/config", folder);
+    assert(!rmdir(path) && !rmdir(folder));
 }
 
 static void demux_tests(void)
@@ -324,6 +365,7 @@ static void demux_tests(void)
 
 int main(void)
 {
+    hub_settings_tests();
     http_range_tests();
     demux_tests();
     api_json_init();

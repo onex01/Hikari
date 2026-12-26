@@ -13,6 +13,9 @@ token.txt.bak
 config/profile.txt
 home-hub.txt
 home-hub.pem
+home-hubs.txt
+home-hubs.tmp
+home-hubs.bak
 server-key.pem
 settings.ini
 /cache/

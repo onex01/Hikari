@@ -14,7 +14,7 @@ from contextlib import redirect_stdout
 import certifi
 import imageio_ffmpeg
 
-from home_hub import LAN, VERSION, prepare_pairing, process_encoder, serve
+from home_hub import LAN, VERSION, pairing_fingerprint, prepare_pairing, process_encoder, serve
 from hub_certificate import issue_certificate
 
 
@@ -131,6 +131,7 @@ def main():
                         time.sleep(2)  # Wi-Fi may still be joining when the user signs in.
         else:
             print(f"Copy home-hub.txt and home-hub.pem from {state} to Hikari/config/ on PSP.", flush=True)
+            print(f"PSP pairing — IPv4: {host}\nKey: {pairing[0].decode()}\nSHA-256: {pairing_fingerprint(state)}", flush=True)
             serve(state, host, pairing, encode, lambda: False)
     except (OSError, ValueError, EOFError) as error:
         parser.exit(1, f"Home hub: {error}\n")

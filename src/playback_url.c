@@ -25,6 +25,18 @@ int playback_media_url(const char *url)
            (length >= 5 && !memcmp(url + length - 5, ".m3u8", 5));
 }
 
+int playback_kodik_embed(const char *url)
+{
+    if (!playback_url_valid(url)) return 0;
+    const char *host = url + 8;
+    const char *path = strchr(host, '/');
+    static const char *const domains[] = { "kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc" };
+    for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); ++i)
+        if ((size_t)(path - host) == strlen(domains[i]) && !memcmp(host, domains[i], path - host))
+            return !strncmp(path, "/seria/", 7) || !strncmp(path, "/video/", 7);
+    return 0;
+}
+
 int playback_libria_url(const char *html, int episode, char out[VIDEO_URL_SIZE])
 {
     char entry[48];

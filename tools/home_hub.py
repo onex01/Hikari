@@ -2,8 +2,12 @@
 """Private LAN transcoder for Hikari. Run with Python 3, FFmpeg and OpenSSL."""
 
 import argparse
+import base64
+import binascii
+import hashlib
 import hmac
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -15,12 +19,16 @@ import sys
 import tempfile
 import threading
 import time
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
 LAN = tuple(ipaddress.ip_network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 LIBRIA_CDN = re.compile(r"cache(?:-cloud[0-9]+)?\.libria\.fun\Z")
+KODIK_CDN = re.compile(r"(?:get|cloud)[0-9]*\.(?:kodik-storage|solodcdn)\.com\Z")
+KODIK_HOSTS = {"kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc"}
 JOB_PATH = re.compile(r"/jobs/([0-9a-f]{32})/(index\.m3u8|segment[0-9]{5}\.ts)\Z")
 MAX_BYTES = 256 * 1024 * 1024
 JOB_TIMEOUT = 570
@@ -33,10 +41,76 @@ def valid_source(source):
         return False
     try:
         url = urlsplit(source)
-        return (url.scheme == "https" and LIBRIA_CDN.fullmatch(url.netloc) is not None
-                and url.path.endswith((".mp4", ".m3u8")))
+        return url.scheme == "https" and (
+            ((LIBRIA_CDN.fullmatch(url.netloc) or KODIK_CDN.fullmatch(url.netloc))
+             and url.path.endswith((".mp4", ".m3u8"))) or
+            (url.netloc in KODIK_HOSTS and url.path.startswith(("/seria/", "/video/"))))
     except ValueError:
         return False
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def resolve_kodik(source):
+    url = urlsplit(source)
+    if url.netloc not in KODIK_HOSTS:
+        return source
+    if getattr(sys, "frozen", False) or hasattr(sys, "getandroidapilevel"):
+        import certifi
+
+        context = ssl.create_default_context(cafile=certifi.where())
+    else:
+        context = ssl.create_default_context()
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+
+    def text(target, limit):
+        with opener.open(Request(target, headers={"User-Agent": "Hikari Home Hub"}), timeout=8) as response:
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Kodik response exceeded its limit")
+        return data.decode("utf-8", errors="replace")
+
+    origin = f"https://{url.netloc}"
+    page = text(source, 256 * 1024)
+    fields = dict(re.findall(r"\b\w+\.(hash|id|type)\s*=\s*'([A-Za-z0-9_-]{1,128})'\s*;", page))
+    if fields.keys() != {"hash", "id", "type"}:
+        raise ValueError("Kodik embed metadata not found")
+    script = re.search(r'src="(/assets/js/app\.player_single\.[A-Za-z0-9_.-]+\.js)"', page)
+    endpoint = "/ftor"
+    if script:
+        encoded = re.search(r'url\s*:\s*atob\("([A-Za-z0-9+/=]{1,128})"\)', text(origin + script[1], 512 * 1024))
+        if encoded:
+            endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
+    if not re.fullmatch(r"/[A-Za-z0-9_-]{1,48}", endpoint):
+        raise ValueError("Kodik endpoint is invalid")
+    payload = json.loads(text(origin + endpoint + "?" + urlencode(fields), 128 * 1024))
+    links = payload.get("links") if isinstance(payload, dict) else None
+    if not isinstance(links, dict):
+        raise ValueError("Kodik did not return video links")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    shift = str.maketrans(alphabet, "STUVWXYZABCDEFGHIJKLMNOPQRstuvwxyzabcdefghijklmnopqr")
+    for quality in ("360", "480", "240", "720", "1080"):
+        items = links.get(quality)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            candidate = item.get("src") if isinstance(item, dict) else None
+            if not isinstance(candidate, str) or len(candidate) > 1024:
+                continue
+            if not candidate.startswith(("//", "https://")):
+                try:
+                    encoded = candidate.translate(shift)
+                    candidate = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True).decode("ascii")
+                except (binascii.Error, UnicodeError):
+                    continue
+            if candidate.startswith("//"):
+                candidate = "https:" + candidate
+            if valid_source(candidate) and KODIK_CDN.fullmatch(urlsplit(candidate).netloc):
+                return candidate
+    raise ValueError("Kodik did not return a supported HTTPS CDN link")
 
 
 class Hub:
@@ -54,6 +128,8 @@ class Hub:
         if not valid_source(source):
             return 400, None
         with self.lock:
+            if self.stopping.is_set():
+                return 503, None
             # Keep a completed job for seeks and repeated viewing. Evict it before
             # accepting a different title so temporary disk usage stays bounded.
             for identity, job in self.jobs.items():
@@ -74,38 +150,41 @@ class Hub:
 
     def transcode(self, identity, source):
         directory = self.directory / identity
+        ready = False
+        try:
+            media = resolve_kodik(source)
+            ready = self.transcode_media(directory, media)
+        except (OSError, ValueError, HTTPException):
+            pass
+        finally:
+            with self.lock:
+                self.jobs[identity][1] = "ready" if ready else "failed"
+                self.active = None
+            print("Home hub: episode ready" if ready else "Home hub: source unavailable, FFmpeg failed or job exceeded its limit", flush=True)
+
+    def transcode_media(self, directory, source):
         args = ["-nostdin", "-hide_banner", "-loglevel", "quiet",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
                 "-vf", "scale=480:272:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,fps=24000/1001",
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-profile:v", "baseline",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-profile:v", "baseline",
                 "-level:v", "3.0", "-refs", "3", "-bf", "0", "-g", "48", "-sc_threshold", "0",
                 "-b:v", "450k", "-maxrate", "600k", "-bufsize", "1200k",
                 "-c:a", "aac", "-profile:a", "aac_low", "-ac", "2", "-ar", "44100", "-b:a", "96k",
-                "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_segment_type", "mpegts",
+                "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
+                "-hls_segment_type", "mpegts",
                 "-hls_segment_filename", str(directory / "segment%05d.ts"), str(directory / "index.m3u8")]
-        ready = False
-        try:
-            deadline = time.monotonic() + JOB_TIMEOUT
+        deadline = time.monotonic() + JOB_TIMEOUT
 
-            def should_stop():
-                return (self.stopping.wait(0.25) or time.monotonic() >= deadline
-                        or sum(path.stat().st_size for path in directory.iterdir()) >= MAX_BYTES)
+        def should_stop():
+            return (self.stopping.wait(0.25) or time.monotonic() >= deadline
+                    or sum(path.stat().st_size for path in directory.iterdir()) >= MAX_BYTES)
 
-            encoded = self.encode(args, should_stop)
-            playlist = directory / "index.m3u8"
-            ready = (encoded and playlist.is_file() and playlist.stat().st_size <= 128 * 1024
-                     and sum(path.stat().st_size for path in directory.iterdir()) <= MAX_BYTES)
-        except OSError:
-            pass
-        finally:
-            if not ready:
-                shutil.rmtree(directory, ignore_errors=True)
-            with self.lock:
-                self.jobs[identity][1] = "ready" if ready else "failed"
-                self.active = None
-            print("Home hub: episode ready" if ready else "Home hub: FFmpeg failed or job exceeded its limit", flush=True)
+        encoded = self.encode(args, should_stop)
+        playlist = directory / "index.m3u8"
+        return (encoded and playlist.is_file() and playlist.stat().st_size <= 128 * 1024
+                and sum(path.stat().st_size for path in directory.iterdir()) <= MAX_BYTES)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -151,9 +230,11 @@ class Handler(BaseHTTPRequestHandler):
             job = hub.jobs.get(identity)
             state = job[1] if job else "missing"
             file = None
-            if state == "ready":
+            directory = hub.directory / identity
+            if state == "ready" or (state == "pending" and self.headers.get("X-Hikari-Progressive") == "1"
+                                    and (directory / "segment00001.ts").is_file()):
                 try:
-                    file = (hub.directory / identity / name).open("rb")
+                    file = (directory / name).open("rb")
                 except FileNotFoundError:
                     pass
         if not file:
@@ -182,6 +263,18 @@ class Server(ThreadingHTTPServer):
         connection, address = super().get_request()
         connection.settimeout(10)
         return connection, address
+
+    def handle_error(self, request, address):
+        error = sys.exc_info()[1]
+        if isinstance(error, ssl.SSLError):
+            print(f"Home hub: TLS from {address[0]} rejected ({error.reason}). Check pairing and PSP clock.", flush=True)
+        elif not isinstance(error, (ConnectionError, TimeoutError)):
+            print(f"Home hub: request failed ({type(error).__name__}).", flush=True)
+
+
+def pairing_fingerprint(state):
+    certificate = (state / "home-hub.pem").read_text(encoding="ascii")
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
 
 
 def prepare_pairing(state, host, issue_certificate):
@@ -218,9 +311,11 @@ def serve(state, host, pairing, encode, stop):
         except KeyboardInterrupt:
             pass
         finally:
-            server.hub.stopping.set()
-            if server.hub.worker:
-                server.hub.worker.join()
+            with server.hub.lock:
+                server.hub.stopping.set()
+                worker = server.hub.worker
+            if worker:
+                worker.join()
 
 
 def openssl_certificate(host, certificate, private_key):
@@ -270,6 +365,7 @@ def main():
     try:
         pairing = prepare_pairing(args.state, host, openssl_certificate)
         print(f"Copy home-hub.txt and home-hub.pem from {args.state} to Hikari/config/ on PSP.", flush=True)
+        print(f"PSP pairing — IPv4: {host}; key: {pairing[0].decode()}; SHA-256: {pairing_fingerprint(args.state)}", flush=True)
         serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Home hub: {error}\n")

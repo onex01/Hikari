@@ -1,6 +1,7 @@
 package app.hikari.hub;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
@@ -88,6 +89,27 @@ public final class MainActivity extends Activity {
         layout.addView(instructions);
         exportConfig = button(layout, "Сохранить home-hub.txt", () -> export(EXPORT_CONFIG, "home-hub.txt"));
         exportCert = button(layout, "Сохранить home-hub.pem", () -> export(EXPORT_CERT, "home-hub.pem"));
+        button(layout, "Данные для настройки PSP", this::showPairing);
+    }
+
+    private String readPairingFile(String name) throws IOException {
+        try (InputStream input = new FileInputStream(new File(getFilesDir(), name))) {
+            byte[] bytes = new byte[96];
+            int length = input.read(bytes);
+            if (length <= 0) throw new IOException();
+            return new String(bytes, 0, length, StandardCharsets.US_ASCII).trim();
+        }
+    }
+
+    private void showPairing() {
+        String message = "Сначала запустите хаб.";
+        try {
+            String[] config = readPairingFile("home-hub.txt").split(" ");
+            String fingerprint = readPairingFile("fingerprint.txt");
+            if (config.length == 2) message = "IPv4: " + config[0] + "\n\nКлюч:\n" + config[1] + "\n\nSHA-256:\n" + fingerprint;
+        } catch (IOException ignored) { }
+        new AlertDialog.Builder(this).setTitle("Настройки PSP → Домашние хабы")
+                .setMessage(message).setPositiveButton("OK", null).show();
     }
 
     private String pairedAddress() {

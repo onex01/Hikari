@@ -17,6 +17,7 @@
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/platform_util.h>
+#include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
 
 #if !defined(MBEDTLS_HAVE_TIME_DATE) || !defined(MBEDTLS_SSL_PROTO_TLS1_2)
@@ -120,7 +121,30 @@ struct MediaConnection {
     mbedtls_ctr_drbg_context drbg;
     char host[256];
     const char *hub_host, *hub_ca;
+    char hub_pin[65];
 };
+
+static int hub_fingerprint(const mbedtls_x509_crt *certificate, char hex[65])
+{
+    unsigned char digest[32];
+    if (mbedtls_sha256_ret(certificate->raw.p, certificate->raw.len, digest, 0)) return -1;
+    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    return 0;
+}
+
+static int verify_hub(void *context, mbedtls_x509_crt *certificate, int depth, uint32_t *flags)
+{
+    const MediaConnection *media = context;
+    if (depth) return 0;
+    char actual[65];
+    if (hub_fingerprint(certificate, actual) || strcmp(actual, media->hub_pin)) {
+        *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+        return 0;
+    }
+    /* The exact leaf certificate was paired out of band for this LAN address. */
+    *flags &= ~(MBEDTLS_X509_BADCERT_NOT_TRUSTED | MBEDTLS_X509_BADCERT_CN_MISMATCH);
+    return 0;
+}
 
 static void disconnect(MediaConnection *session)
 {
@@ -161,10 +185,15 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
     if (rc != 0)
         goto tls_error;
     phase = "TLS trust store";
-    const char *ca = session->hub_ca ? session->hub_ca : hikari_api_ca_pem;
-    rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)ca, strlen(ca) + 1);
-    if (rc != 0)
-        goto tls_error;
+    const char *ca = session->hub_host ? session->hub_ca : hikari_api_ca_pem;
+    if (ca) {
+        rc = mbedtls_x509_crt_parse(&session->ca, (const unsigned char *)ca, strlen(ca) + 1);
+        if (rc != 0) goto tls_error;
+        if (session->hub_host && !session->hub_pin[0]) {
+            rc = hub_fingerprint(&session->ca, session->hub_pin);
+            if (rc) goto tls_error;
+        }
+    }
 
     if (session->connection.media && !session->hub_host) {
         hikari_log("Video TLS host: %s", host);
@@ -180,6 +209,7 @@ static int connect_tls(MediaConnection *session, const char *host, int timeout,
     mbedtls_ssl_conf_min_version(&session->config, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
     mbedtls_ssl_conf_authmode(&session->config, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&session->config, &session->ca, NULL);
+    if (session->hub_host) mbedtls_ssl_conf_verify(&session->config, verify_hub, session);
     mbedtls_ssl_conf_rng(&session->config, mbedtls_ctr_drbg_random, &session->drbg);
     rc = mbedtls_ssl_setup(&session->connection.ssl, &session->config);
     if (rc == 0)
@@ -355,12 +385,13 @@ MediaConnection *https_media_create(void)
     return media;
 }
 
-MediaConnection *https_media_create_hub(const char *host, const char *certificate)
+MediaConnection *https_media_create_hub(const char *host, const char *certificate, const char *fingerprint)
 {
     MediaConnection *media = https_media_create();
     if (media) {
         media->hub_host = host;
         media->hub_ca = certificate;
+        if (fingerprint) snprintf(media->hub_pin, sizeof(media->hub_pin), "%s", fingerprint);
     }
     return media;
 }
@@ -372,7 +403,7 @@ int https_hub_submit(MediaConnection *media, const char *key, const char *source
     *response = (HttpResponse){0};
     disconnect(media);
     if (interrupted(&media->connection)) return -1;
-    if (connect_tls(media, media->hub_host, TLS_TIMEOUT_US, diagnostic, sizeof(diagnostic))) {
+    if (connect_tls(media, media->hub_host, ASSET_TIMEOUT_US, diagnostic, sizeof(diagnostic))) {
         hikari_log("Home hub TLS: %s", diagnostic);
         disconnect(media);
         return -1;
@@ -440,7 +471,8 @@ int https_media_get(MediaConnection *media, char *url, HttpSink sink, void *cont
         }
         int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s%s\r\n"
                          "User-Agent: Hikari/" HIKARI_VERSION " (PSP)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
-                         "Connection: keep-alive\r\n%s\r\n", path, host, media->hub_host ? ":8443" : "", range_header);
+                         "Connection: keep-alive\r\n%s%s\r\n", path, host, media->hub_host ? ":8443" : "", range_header,
+                         media->hub_host ? "X-Hikari-Progressive: 1\r\n" : "");
         if (n < 0 || n >= (int)sizeof(request)) return -1;
         media->connection.deadline_us = sceKernelGetSystemTimeWide() + HTTP_TIMEOUT_US;
         *response = (HttpResponse){0};

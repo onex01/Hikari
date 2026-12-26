@@ -43,6 +43,8 @@ typedef struct {
     uint64_t started;
     int prefix, submitted;
     int needs_hub;
+    const HomeHub *hub;
+    atomic_uint duration;
 } Player;
 
 static uint64_t now(void)
@@ -57,11 +59,12 @@ static int controls(Player *p)
     unsigned pressed = pad.Buttons & ~p->buttons;
     p->buttons = pad.Buttons;
     if (pressed & PSP_CTRL_CIRCLE) return p->command = EXIT;
-    if (p->result->duration && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
+    unsigned duration = atomic_load(&p->duration);
+    if (duration && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
         unsigned ms = p->position;
         if (pressed & PSP_CTRL_LEFT) ms = ms > 10000 ? ms - 10000 : 0;
         else ms += 10000;
-        p->target = ms < p->result->duration ? ms : p->result->duration - 1;
+        p->target = ms < duration ? ms : duration - 1;
         return p->command = SEEK;
     }
     if (pressed & (PSP_CTRL_CROSS | PSP_CTRL_START)) {
@@ -102,14 +105,28 @@ static int enqueue(void *context, const unsigned char *bytes, size_t size)
     return 0;
 }
 
+static int open_playlist(Player *p, const char *url, char *buffer, unsigned minimum);
+
 static int download(SceSize size, void *argument)
 {
     (void)size;
     Player *p = *(Player **)argument;
     char url[VIDEO_URL_SIZE];
-    unsigned ms;
+    unsigned ms, position = p->start;
+    char *playlist_buffer = p->playlist.growing ? malloc(PLAYLIST_LIMIT + 1) : NULL;
     int rc = 0;
-    while (!atomic_load(&p->stop) && (rc = native_hls_next(&p->playlist, url, &ms)) > 0) {
+    while (!atomic_load(&p->stop)) {
+        rc = native_hls_next(&p->playlist, url, &ms);
+        if (!rc && p->playlist.growing) {
+            char base[VIDEO_URL_SIZE];
+            strcpy(base, p->playlist.base);
+            if (!playlist_buffer || open_playlist(p, base, playlist_buffer, position) ||
+                p->playlist.duration < position ||
+                (position < p->playlist.duration && native_hls_seek(&p->playlist, position) != position)) { rc = -1; break; }
+            if (position == p->playlist.duration) break;
+            continue;
+        }
+        if (rc <= 0) break;
         HttpResponse response = {0};
         unsigned start = atomic_load(&p->written);
         char original[VIDEO_URL_SIZE];
@@ -129,7 +146,9 @@ static int download(SceSize size, void *argument)
             rc = -1;
         }
         if (rc || !response.length) { rc = -1; break; }
+        position += ms;
     }
+    free(playlist_buffer);
     atomic_store(&p->done, atomic_load(&p->stop) || rc < 0 ? -1 : 1);
     return 0;
 }
@@ -142,34 +161,43 @@ static int collect(void *context, const unsigned char *data, size_t size)
     return 0;
 }
 
-static int open_playlist(Player *p, const char *url, int wait_for_hub)
+static int open_playlist(Player *p, const char *url, char *buffer, unsigned minimum)
 {
     char path[VIDEO_URL_SIZE], variant[VIDEO_URL_SIZE];
     strcpy(path, url);
-    for (int i = 0; i < 3; ++i) {
-        char *cursor = (char *)p->buffer;
+    uint64_t deadline = now() + 600000000ULL;
+    for (int variants = 0; variants < 3;) {
+        char *cursor = buffer;
         HttpResponse response;
-        uint64_t deadline = now() + 600000000ULL;
-        while (https_media_get(p->net, path, collect, &cursor, PLAYLIST_LIMIT, NULL, &response)) {
-            if (!wait_for_hub || response.status != 503 || now() >= deadline || controls(p)) return -1;
-            cursor = (char *)p->buffer;
+        if (https_media_get(p->net, path, collect, &cursor, PLAYLIST_LIMIT, NULL, &response)) {
+            if (!p->hub || response.status != 503 || now() >= deadline || atomic_load(&p->stop)) return -1;
             sceKernelDelayThread(500000);
+            continue;
         }
-        if (memchr(p->buffer, 0, response.length)) return -1;
+        if (memchr(buffer, 0, response.length)) return -1;
         *cursor = 0;
-        int rc = native_hls_parse(&p->playlist, path, (char *)p->buffer, variant);
+        NativeHlsPlaylist next;
+        int rc = p->hub ? native_hls_parse_hub(&next, path, buffer, variant) : native_hls_parse(&next, path, buffer, variant);
         if (rc <= 0) {
-            if (rc == HLS_UNSUPPORTED) p->needs_hub = 1;
+            if (!p->hub && rc == HLS_UNSUPPORTED) p->needs_hub = 1;
             if (rc) return -1;
-            char *body = malloc(response.length + 1);
+            if (next.growing && next.duration <= minimum) {
+                if (now() >= deadline || atomic_load(&p->stop)) return -1;
+                sceKernelDelayThread(500000);
+                continue;
+            }
+            size_t length = next.end - buffer;
+            char *body = malloc(length + 1);
             if (!body) return -1;
-            memcpy(body, p->buffer, response.length + 1);
-            p->playlist.end = body + (p->playlist.end - (char *)p->buffer);
-            p->playlist.body = p->playlist.cursor = body + 8;
-            p->result->duration = p->playlist.duration;
-            hikari_log("HLS duration=%u playlist=%u", p->playlist.duration, (unsigned)response.length);
+            memcpy(body, buffer, length + 1);
+            if (p->playlist.body) free(p->playlist.body - 8);
+            next.end = body + length;
+            next.body = next.cursor = body + 8;
+            p->playlist = next;
+            atomic_store(&p->duration, next.duration);
             return 0;
         }
+        ++variants;
         strcpy(path, variant);
     }
     return -1;
@@ -498,6 +526,7 @@ static int run_mp4(Player *p, const char *url)
         goto done;
     }
     p->result->duration = duration / 1000;
+    atomic_store(&p->duration, p->result->duration);
     if (p->target >= p->result->duration) p->target = 0;
     if (p->target && av_seek_frame(format, video, av_rescale_q(p->target, (AVRational){1,1000},
                                                                track->time_base), AVSEEK_FLAG_BACKWARD) < 0) goto done;
@@ -536,11 +565,12 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     Player *p = calloc(1, sizeof(*p));
     if (!p) return -1;
     p->result = result;
+    p->hub = hub;
     uint64_t began = now();
     hikari_log("Media display: framebuffer VRAM=%u bytes", 2u * 512 * 272 * 4);
     p->target = resume <= 86400 ? resume * 1000 : 0;
     p->buttons = PSP_CTRL_CROSS;
-    p->net = hub ? https_media_create_hub(hub->host, hub->certificate) : https_media_create();
+    p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint) : https_media_create();
     p->video = malloc(VIDEO_LIMIT);
     p->audio = malloc(AUDIO_LIMIT);
     p->queue = malloc(AUDIO_QUEUE);
@@ -563,8 +593,8 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
         snprintf(hub_url, sizeof(hub_url), "https://%s%s", hub->host, path);
         url = hub_url;
     }
-    if (!mp4 && open_playlist(p, url, hub != NULL)) goto done;
-    if (!mp4 && p->target >= result->duration) p->target = 0;
+    if (!mp4 && open_playlist(p, url, (char *)p->buffer, p->target)) goto done;
+    if (!mp4 && p->target >= p->playlist.duration) p->target = 0;
     do {
         rc = -1;
         p->command = p->pending = p->queued = 0;
@@ -589,7 +619,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
         p->codec = NULL;
         if (p->command == SEEK) {
             https_media_destroy(p->net);
-            p->net = hub ? https_media_create_hub(hub->host, hub->certificate) : https_media_create();
+            p->net = hub ? https_media_create_hub(hub->host, hub->certificate, hub->fingerprint) : https_media_create();
             if (!p->net) break;
             if (mp4) https_media_set_interrupt(p->net, network_controls, p);
         }
@@ -597,6 +627,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     result->completed = !rc && !p->command && result->frames > 0;
     if (!result->frames && p->command != EXIT) rc = -1;
 done:
+    result->duration = atomic_load(&p->duration);
     if (p->command == EXIT) rc = 0;
     else if (p->needs_hub) rc = NATIVE_NEEDS_HUB;
     hikari_log("Dropped video frames=%u", p->dropped);

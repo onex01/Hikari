@@ -3,6 +3,7 @@
 #include "diagnostics.h"
 #include "log.h"
 #include "osk.h"
+#include "home_hubs.h"
 #include "ui_font.h"
 
 #include <pspctrl.h>
@@ -32,7 +33,7 @@ static const unsigned int sections[] = { 0, DISCOVER_RECOMMENDED, DISCOVER_WATCH
 static unsigned int __attribute__((aligned(16))) display_list[4096];
 static Catalog library, search_results, more_results;
 enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK, VIDEO, DETAIL_TABS };
-enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_DEBUG, SET_LOGOUT, SET_EXIT, OPTIONS_COUNT };
+enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_HUBS, SET_DEBUG, SET_LOGOUT, SET_EXIT, OPTIONS_COUNT };
 
 typedef struct { unsigned int color; short x, y, z, padding; } Vertex;
 typedef struct { int status, page, next, total; size_t selected; } Page;
@@ -40,6 +41,8 @@ typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
     int fullscreen, debug, video_status, confirm_logout;
+    int show_hubs, hub_selection, hub_notice;
+    HubList hubs;
     Playback video;
     size_t screenshot, comment;
     const char *description, *description_next;
@@ -196,8 +199,8 @@ static void render_video(View *view)
                      TR("Нативный плеер Hikari", "Hikari native player"));
         const char *message = "";
         switch (view->video_status) {
-        case -1: message = TR("Проверяем поток. Подготовка через хаб может занять несколько минут. O: назад.",
-                              "Checking stream. The home hub may take a few minutes. O: back."); break;
+        case -1: message = TR("Проверяем поток и ждём первые сегменты. O: назад.",
+                              "Checking stream and waiting for the first segments. O: back."); break;
         case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
         case VIDEO_PLAYER_MISSING: message = TR("Нативный видеоплеер недоступен",
                                                  "Native video player unavailable"); break;
@@ -206,7 +209,9 @@ static void render_video(View *view)
         case VIDEO_HUB_REQUIRED: message = TR("Поток слишком тяжёл для PSP. Нужен домашний хаб или другой источник.",
                                               "Stream is too demanding for PSP. Use the home hub or choose another source."); break;
         case VIDEO_HUB_ERROR: message = TR("Домашний хаб не подготовил видео. Проверьте его журнал.",
-                                           "Home hub could not prepare the video. Check its log."); break;
+                                            "Home hub could not prepare the video. Check its log."); break;
+        case VIDEO_PROVIDER_PAGE: message = TR("Kodik прислал страницу плеера. Добавьте домашний хаб или выберите другой источник.",
+                                               "Kodik returned a player page. Pair a home hub or choose another source."); break;
         }
         ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
             TR("X: пауза  ←/→: перемотка  O: назад. Позиция сохраняется на PSP.",
@@ -364,16 +369,27 @@ static void render(View *view, const Profile *profile, const char *version, cons
             footer = TR("□: просмотрено / нет  X: плеер  O: назад", "□: toggle watched  X: player  O: back");
         if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
             TR("□/△: страницы комментариев", "□/△: comment pages"));
+    } else if (view->show_hubs) {
+        ui_font_text(25, 91, 430, 0, white, TR("Домашние хабы в порядке подключения", "Home hubs in connection order"));
+        for (int i = 0; i < view->hubs.count; ++i) {
+            snprintf(label, sizeof(label), "%d. %s", i + 1, view->hubs.entries[i].host);
+            ui_font_text(25, 114 + i * 20, 430, 0, i == view->hub_selection ? accent : muted, label);
+        }
+        if (!view->hubs.count) ui_font_text(25, 114, 430, 0, muted, TR("Хабы не добавлены", "No hubs paired"));
+        if (view->hub_notice) ui_font_text(25, 195, 430, 0, accent, view->hub_notice == 1 ?
+            TR("Неверные данные или список заполнен", "Invalid pairing details or list is full") :
+            TR("Не удалось прочитать или сохранить хабы", "Could not read or save hubs"));
+        footer = TR("X: добавить  △: первым  □: удалить  O: назад", "X: add  △: make first  □: remove  O: back");
     } else if (view->tab == OPTIONS) {
         const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
                                view->settings->language == LANGUAGE_RUSSIAN ? "Русский" : "English";
         const char *yes = TR("Вкл.", "On"), *no = TR("Выкл.", "Off");
-        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "", "" };
-        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Debug: память и ресурсы", "Выйти из аккаунта", "Закрыть Hikari" };
-        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Debug: memory and resources", "Sign out", "Close Hikari" };
+        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "", "", "" };
+        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Домашние хабы", "Debug: память и ресурсы", "Выйти из аккаунта", "Закрыть Hikari" };
+        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Home hubs", "Debug: memory and resources", "Sign out", "Close Hikari" };
         for (int i = 0; i < OPTIONS_COUNT; ++i) {
-            ui_font_text(25, 91 + i * 21, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
-            ui_font_text(290, 91 + i * 21, 140, 0, muted, values[i]);
+            ui_font_text(25, 91 + i * 18, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
+            ui_font_text(290, 91 + i * 18, 140, 0, muted, values[i]);
         }
         if (view->confirm_logout) ui_font_text(25, 218, 430, 0, accent,
             TR("Удалить сеанс на PSP? X: выйти  O: отмена", "Remove session on PSP? X: sign out  O: cancel"));
@@ -527,6 +543,61 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 idle_frames = 0;
                 render(&view, profile, version, items, count, *selected, page, source);
             }
+        }
+        if (view.show_hubs) {
+            if (pressed & PSP_CTRL_CIRCLE) {
+                view.show_hubs = 0;
+                secret_clear(&view.hubs, sizeof(view.hubs));
+                continue;
+            }
+            int count = view.hubs.count, index = view.hub_selection;
+            HubList updated = view.hubs;
+            int changed = 0;
+            if (count && pressed & PSP_CTRL_UP) view.hub_selection = (index + count - 1) % count;
+            if (count && pressed & PSP_CTRL_DOWN) view.hub_selection = (index + 1) % count;
+            if (count && pressed & PSP_CTRL_SQUARE) {
+                memmove(updated.entries + index, updated.entries + index + 1, (count - index - 1) * sizeof(HubEntry));
+                --updated.count;
+                changed = 1;
+            } else if (index && pressed & PSP_CTRL_TRIANGLE) {
+                HubEntry first = updated.entries[index];
+                memmove(updated.entries + 1, updated.entries, index * sizeof(HubEntry));
+                updated.entries[0] = first;
+                secret_clear(&first, sizeof(first));
+                index = 0;
+                changed = 1;
+            } else if (pressed & PSP_CTRL_CROSS) {
+                HubEntry item = {0};
+                sceGuTerm();
+                int rc = osk_input(ui_string(settings, "IPv4 домашнего хаба", "Home hub IPv4"), item.host, sizeof(item.host));
+                if (!rc && !home_hub_address(item.host)) rc = -1;
+                if (!rc) rc = osk_input(ui_string(settings, "Ключ хаба (64 символа)", "Hub key (64 characters)"), item.key, sizeof(item.key));
+                if (!rc && strspn(item.key, "0123456789abcdef") != 64) rc = -1;
+                if (!rc) rc = osk_input(ui_string(settings, "Отпечаток SHA-256 (64 символа)", "SHA-256 fingerprint (64 characters)"), item.fingerprint, sizeof(item.fingerprint));
+                if (!rc && strspn(item.fingerprint, "0123456789abcdef") != 64) rc = -1;
+                init_display(&view);
+                previous = 0xffffffffu;
+                if (!rc) {
+                    for (index = 0; index < count && strcmp(updated.entries[index].host, item.host); ++index) {}
+                    if (index == HOME_HUB_LIMIT) rc = -1;
+                    else {
+                        updated.entries[index] = item;
+                        if (index == count) ++updated.count;
+                        changed = 1;
+                    }
+                }
+                view.hub_notice = rc < 0;
+                secret_clear(&item, sizeof(item));
+            }
+            if (changed) {
+                view.hub_notice = home_hubs_save(settings->executable, &updated) ? 2 : 0;
+                if (!view.hub_notice) {
+                    view.hubs = updated;
+                    view.hub_selection = index < updated.count ? index : updated.count ? updated.count - 1 : 0;
+                }
+            }
+            secret_clear(&updated, sizeof(updated));
+            continue;
         }
         if (view.confirm_logout) {
             if (pressed & PSP_CTRL_CROSS) {
@@ -685,6 +756,12 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 if (view.option == SET_EXIT) break;
                 if (view.option == SET_LOGOUT) { view.confirm_logout = 1; view.notice = 0; continue; }
                 if (view.option == SET_DEBUG) { view.debug = 1; view.notice = 0; continue; }
+                if (view.option == SET_HUBS) {
+                    view.show_hubs = 1;
+                    view.hub_selection = 0;
+                    view.hub_notice = home_hubs_load(settings->executable, &view.hubs) ? 2 : 0;
+                    continue;
+                }
                 if (view.option == SET_LANGUAGE) settings->language = (settings->language + 1) % 3;
                 if (view.option == SET_POSTERS) settings->list_posters = !settings->list_posters;
                 if (view.option == SET_SPOILERS) settings->hide_spoilers = !settings->hide_spoilers;
