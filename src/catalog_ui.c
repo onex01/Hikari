@@ -215,8 +215,8 @@ static void render_video(View *view)
                                                "Kodik returned a player page. Pair a home hub or choose another source."); break;
         }
         ui_font_wrap(25, 176, 425, 3, muted, *message ? message :
-            TR("X: пауза  ←/→: перемотка  O: назад. Позиция сохраняется на PSP.",
-               "X: pause  Left/right: seek  O: back. Position is saved on PSP."));
+            TR("X: пауза  ←/→: перемотка  □: шкала  △: формат  O: назад.",
+               "X: pause  Left/right: seek  Square: controls  Triangle: aspect  O: back."));
     } else if (view->video_status == LOADING) {
         ui_font_text(25, 125, 420, 0, white, TR("Загрузка…", "Loading…"));
     } else if (video->count <= 0) {

@@ -125,6 +125,7 @@ struct MediaConnection {
     int public_hub, discover_hub;
     struct in_addr public_ip;
     char hub_pin[65];
+    char viewer[33];
 };
 
 static int hub_fingerprint(const mbedtls_x509_crt *certificate, char hex[65])
@@ -424,24 +425,25 @@ MediaConnection *https_media_create_hub(const char *host, const char *certificat
 }
 
 static int hub_post(MediaConnection *media, const char *path, const char *key, const char *body, HttpSink sink,
-                    void *context, size_t limit, HttpResponse *response)
+                    void *context, size_t limit, HttpResponse *response, int timeout)
 {
-    char diagnostic[160], request[1024], authorization[96] = "";
+    char diagnostic[160], request[1024], authorization[96] = "", viewer[56] = "";
     *response = (HttpResponse){0};
     disconnect(media);
     if (interrupted(&media->connection)) return -1;
-    if (connect_tls(media, media->hub_host, ASSET_TIMEOUT_US, diagnostic, sizeof(diagnostic))) {
+    if (connect_tls(media, media->hub_host, timeout, diagnostic, sizeof(diagnostic))) {
         hikari_log("Home hub TLS: %s", diagnostic);
         disconnect(media);
         return -1;
     }
     if (key && *key) snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s\r\n", key);
+    if (media->viewer[0]) snprintf(viewer, sizeof(viewer), "X-Hikari-Viewer: %s\r\n", media->viewer);
     int n = snprintf(request, sizeof(request), "POST %s HTTP/1.1\r\nHost: %s%s\r\n"
-                     "%sContent-Type: text/plain\r\n"
+                     "%s%sContent-Type: text/plain\r\n"
                      "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
-                     path, media->hub_host, media->public_hub ? "" : ":8443", authorization, (unsigned)strlen(body), body);
+                     path, media->hub_host, media->public_hub ? "" : ":8443", authorization, viewer, (unsigned)strlen(body), body);
     int io = 0, rc = -1;
-    media->connection.deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
+    media->connection.deadline_us = sceKernelGetSystemTimeWide() + timeout;
     if (n > 0 && n < (int)sizeof(request) && !write_request(&media->connection, request, n) &&
         !http_stream_response(read_https, &media->connection, response, sink, context, limit, NULL, &io) &&
         response->status == 200) rc = 0;
@@ -452,11 +454,27 @@ static int hub_post(MediaConnection *media, const char *path, const char *key, c
 }
 
 int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
-                     void *context, size_t limit, HttpResponse *response)
+                     void *context, size_t limit, HttpResponse *response, char viewer[33])
 {
-    int rc = hub_post(media, "/jobs", key, source, sink, context, limit, response);
+    unsigned char random[16];
+    if (psp_net_entropy(NULL, random, sizeof(random))) return -1;
+    for (size_t i = 0; i < sizeof(random); ++i) snprintf(viewer + i * 2, 3, "%02x", random[i]);
+    memcpy(media->viewer, viewer, 33);
+    int rc = hub_post(media, "/jobs", key, source, sink, context, limit, response, ASSET_TIMEOUT_US);
     disconnect(media);
     return rc;
+}
+
+void https_hub_release(MediaConnection *media, const char *key, const char *playlist, const char viewer[33])
+{
+    char path[64];
+    snprintf(path, sizeof(path), "%.38s/cancel", playlist);
+    memcpy(media->viewer, viewer, 33);
+    atomic_store(&media->connection.cancelled, 0);
+    https_media_set_interrupt(media, NULL, NULL);
+    HttpResponse response;
+    hub_post(media, path, key, "", NULL, NULL, 0, &response, 1000000);
+    disconnect(media);
 }
 
 static int collect_pairing(void *context, const unsigned char *bytes, size_t length)
@@ -477,7 +495,7 @@ int https_hub_pair(const char *host, int public_tls, const char *credential, cha
     int full_key = strlen(credential) == 64;
     int code = !full_key && *credential;
     int rc = hub_post(media, code ? "/pair" : "/check", full_key ? credential : NULL,
-                      code ? credential : "", collect_pairing, &cursor, sizeof(output) - 1, &response);
+                      code ? credential : "", collect_pairing, &cursor, sizeof(output) - 1, &response, ASSET_TIMEOUT_US);
     if (!rc) {
         *cursor = 0;
         if (code) {

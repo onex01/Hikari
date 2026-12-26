@@ -20,7 +20,8 @@ MediaConnection *https_media_create(void);
 MediaConnection *https_media_create_hub(const char *host, const char *certificate, const char *fingerprint, int public_tls);
 int https_hub_pair(const char *host, int public_tls, const char *credential, char key[65], char fingerprint[65]);
 int https_hub_submit(MediaConnection *media, const char *key, const char *source, HttpSink sink,
-                     void *context, size_t limit, HttpResponse *response);
+                     void *context, size_t limit, HttpResponse *response, char viewer[33]);
+void https_hub_release(MediaConnection *media, const char *key, const char *playlist, const char viewer[33]);
 void https_media_set_interrupt(MediaConnection *media, int (*interrupt)(void *), void *context);
 void https_media_cancel(MediaConnection *media);
 void https_media_destroy(MediaConnection *media);

@@ -80,6 +80,24 @@ static int dimensions(AvcFrame *frame)
     if (b.error) return -1;
     frame->width = width;
     frame->height = height;
+    frame->sar_num = frame->sar_den = 1;
+    if (b.bit < b.limit && bits(&b, 1) && bits(&b, 1)) {
+        static const unsigned sar[][2] = {{0,0}, {1,1}, {12,11}, {10,11}, {16,11}, {40,33},
+            {24,11}, {20,11}, {32,11}, {80,33}, {18,11}, {15,11}, {64,33}, {160,99},
+            {4,3}, {3,2}, {2,1}};
+        unsigned id = bits(&b, 8), num = 0, den = 0;
+        if (id == 255) {
+            num = bits(&b, 16);
+            den = bits(&b, 16);
+        } else if (id < sizeof(sar) / sizeof(sar[0])) {
+            num = sar[id][0];
+            den = sar[id][1];
+        }
+        if (!b.error && num && den) {
+            frame->sar_num = num;
+            frame->sar_den = den;
+        }
+    }
     return 0;
 }
 

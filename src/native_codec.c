@@ -1,4 +1,5 @@
 #include "native_codec.h"
+#include "ui_font.h"
 #include "native_software.h"
 #include "log.h"
 #include "diagnostics.h"
@@ -40,7 +41,8 @@ struct Decoder {
     void *workspace, *surface, *ddr;
     SceUID block;
     int initialized, created, width, height, stride, primed, channel, rate, codec, frames;
-    unsigned swap_vcount;
+    unsigned swap_vcount, draw_offset;
+    int display_ready;
     unsigned long audio[80] __attribute__((aligned(64)));
     unsigned char input[8192] __attribute__((aligned(64)));
     short pcm[2304] __attribute__((aligned(64)));
@@ -239,15 +241,29 @@ int decoder_picture(Decoder *d)
     return 1;
 }
 
-void decoder_present(Decoder *d)
+void decoder_present(Decoder *d, unsigned sar_num, unsigned sar_den, int wide,
+                     const char *status, unsigned progress)
 {
-    static unsigned list[512] __attribute__((aligned(16)));
+    static unsigned list[768] __attribute__((aligned(16)));
     typedef struct { short u, v, x, y, z; } Sprite;
-    int w = 480, h = w * d->height / d->width;
-    if (h > 272) { h = 272; w = h * d->width / d->height; }
+    typedef struct { unsigned color; short x, y, z, pad; } Rectangle;
+    uint64_t ratio_w = wide ? 16 : (uint64_t)d->width * sar_num;
+    uint64_t ratio_h = wide ? 9 : (uint64_t)d->height * sar_den;
+    int w = 480, h = 272;
+    if (w * ratio_h > h * ratio_w) w = h * ratio_w / ratio_h;
+    else h = w * ratio_h / ratio_w;
     int x = (480 - w) / 2, y = (272 - h) / 2;
     if (d->swap_vcount == sceDisplayGetVcount()) sceDisplayWaitVblankStart();
     sceGuStart(GU_DIRECT, list);
+    if (!d->display_ready) {
+        void *front = NULL;
+        int stride, format;
+        sceDisplayGetFrameBuf(&front, &stride, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
+        d->draw_offset = ((uintptr_t)front & 0x1fffff) ? 0 : 512 * 272 * 4;
+        sceGuDrawBuffer(GU_PSM_8888, (void *)(uintptr_t)d->draw_offset, 512);
+        sceGuDispBuffer(480, 272, (void *)(uintptr_t)(d->draw_offset ^ (512 * 272 * 4)), 512);
+        d->display_ready = 1;
+    }
     sceGuClearColor(0xff000000);
     sceGuClear(GU_COLOR_BUFFER_BIT);
     sceGuEnable(GU_TEXTURE_2D);
@@ -270,11 +286,26 @@ void decoder_present(Decoder *d)
         sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2 * strips, NULL, vertices);
     }
     sceGuDisable(GU_TEXTURE_2D);
+    if (status) {
+        Rectangle *v = sceGuGetMemory(6 * sizeof(*v));
+        v[0] = (Rectangle){0xff181312, 0, 224, 0, 0};
+        v[1] = (Rectangle){0xff181312, 480, 272, 0, 0};
+        v[2] = (Rectangle){0xff535050, 12, 229, 0, 0};
+        v[3] = (Rectangle){0xff535050, 468, 232, 0, 0};
+        v[4] = (Rectangle){0xffeaab53, 12, 229, 0, 0};
+        v[5] = (Rectangle){0xffeaab53, 12 + progress, 232, 0, 0};
+        sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 6, NULL, v);
+    }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    if (status) {
+        ui_font_target(d->draw_offset);
+        ui_font_text(12, 234, 456, 0, 0xffeeeeee, status);
+        ui_font_text(12, 251, 456, 0, 0xffeeeeee, "X: Play/Pause   Left/Right: 10s   O: Back   [ ]: HUD   △: Aspect");
+    }
     d->swap_vcount = sceDisplayGetVcount();
     guSwapBuffersBehaviour(PSP_DISPLAY_SETBUF_NEXTFRAME);
-    sceGuSwapBuffers();
+    d->draw_offset = (uintptr_t)sceGuSwapBuffers();
 }
 
 int decoder_audio(Decoder *d, const unsigned char *data, size_t size, int rate, int mp3)

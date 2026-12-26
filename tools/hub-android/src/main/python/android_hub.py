@@ -20,4 +20,4 @@ def run(directory, host, service):
             print("Home hub: Android FFmpeg did not complete the conversion", flush=True)
         return success
 
-    serve(state, host, pairing, encode, service.shouldStop)
+    serve(state, host, pairing, encode, service.shouldStop, workers=1)

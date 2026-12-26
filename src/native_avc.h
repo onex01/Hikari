@@ -6,7 +6,7 @@
 typedef struct {
     unsigned char sps[1024], pps[1024];
     unsigned sps_size, pps_size, width, height, profile;
-    unsigned level, references;
+    unsigned level, references, sar_num, sar_den;
     unsigned char *packet;
     size_t size;
     int key;

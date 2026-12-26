@@ -35,7 +35,7 @@ def configure_autostart(state, enabled, args):
         command = [sys.executable]
     else:
         command = [sys.executable, str(Path(__file__).resolve())]
-    command += ["--background", "--state", str(state)]
+    command += ["--background", "--state", str(state), "--workers", str(args.workers)]
     if enabled and args.mode != "home":
         command += ["--mode", args.mode]
         if args.certificate:
@@ -127,7 +127,7 @@ def main():
             with (state / "hub.log").open("w", encoding="utf-8") as log, redirect_stdout(log):
                 for attempt in range(60):
                     try:
-                        serve(state, host, pairing, encode, lambda: False, args.mode)
+                        serve(state, host, pairing, encode, lambda: False, args.mode, workers=args.workers)
                         break
                     except OSError as error:
                         if attempt == 59:
@@ -137,7 +137,7 @@ def main():
         else:
             if args.mode == "home":
                 print(f"PSP: choose Home by IP and enter {host}.", flush=True)
-            serve(state, host, pairing, encode, lambda: False, args.mode, pin)
+            serve(state, host, pairing, encode, lambda: False, args.mode, pin, args.workers)
     except (OSError, ValueError, EOFError) as error:
         parser.exit(1, f"Home hub: {error}\n")
 

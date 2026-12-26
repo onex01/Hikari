@@ -18,10 +18,11 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
@@ -30,6 +31,8 @@ LIBRIA_CDN = re.compile(r"cache(?:-cloud[0-9]+)?\.libria\.fun\Z")
 KODIK_CDN = re.compile(r"(?:get|cloud)[0-9]*\.(?:kodik-storage|solodcdn)\.com\Z")
 KODIK_HOSTS = {"kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc"}
 JOB_PATH = re.compile(r"/jobs/([0-9a-f]{32})/(index\.m3u8|segment[0-9]{5}\.ts)\Z")
+JOB_CANCEL = re.compile(r"/jobs/([0-9a-f]{32})/cancel\Z")
+VIEWER_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_BYTES = 256 * 1024 * 1024
 JOB_TIMEOUT = 570
 VERSION = (Path(__file__).with_name("VERSION") if getattr(sys, "frozen", False) else
@@ -78,27 +81,46 @@ def resolve_kodik(source):
         context = ssl.create_default_context()
     opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
 
-    def text(target, limit):
-        with opener.open(Request(target, headers={"User-Agent": "Hikari Home Hub"}), timeout=8) as response:
-            data = response.read(limit + 1)
+    def text(target, limit, stage):
+        try:
+            with opener.open(Request(target, headers={"User-Agent": "Hikari Home Hub"}), timeout=5) as response:
+                data = response.read(limit + 1)
+        except HTTPError as error:
+            error.close()
+            raise ValueError(f"Kodik {stage} returned HTTP {error.code}") from None
         if len(data) > limit:
             raise ValueError("Kodik response exceeded its limit")
         return data.decode("utf-8", errors="replace")
 
     origin = f"https://{url.netloc}"
-    page = text(source, 256 * 1024)
+    official = "https://kodikplayer.com"
+    try:
+        page = text(source, 256 * 1024, "player page")
+    except (URLError, ValueError):
+        if origin == official:
+            raise
+        origin = official
+        page = text(official + url.path + ("?" + url.query if url.query else ""), 256 * 1024, "player page")
     fields = dict(re.findall(r"\b\w+\.(hash|id|type)\s*=\s*'([A-Za-z0-9_-]{1,128})'\s*;", page))
     if fields.keys() != {"hash", "id", "type"}:
         raise ValueError("Kodik embed metadata not found")
     script = re.search(r'src="(/assets/js/app\.player_single\.[A-Za-z0-9_.-]+\.js)"', page)
     endpoint = "/ftor"
     if script:
-        encoded = re.search(r'url\s*:\s*atob\("([A-Za-z0-9+/=]{1,128})"\)', text(origin + script[1], 512 * 1024))
+        encoded = re.search(r'url\s*:\s*atob\("([A-Za-z0-9+/=]{1,128})"\)', text(origin + script[1], 512 * 1024, "player script"))
         if encoded:
             endpoint = base64.b64decode(encoded[1], validate=True).decode("ascii")
     if not re.fullmatch(r"/[A-Za-z0-9_-]{1,48}", endpoint):
         raise ValueError("Kodik endpoint is invalid")
-    payload = json.loads(text(origin + endpoint + "?" + urlencode(fields), 128 * 1024))
+    query = "?" + urlencode(fields)
+    try:
+        body = text(origin + endpoint + query, 128 * 1024, "video links")
+    except (URLError, ValueError):
+        if origin == official:
+            raise
+        # Embed mirrors do not always serve the video-links endpoint themselves.
+        body = text(official + endpoint + query, 128 * 1024, "video links")
+    payload = json.loads(body)
     links = payload.get("links") if isinstance(payload, dict) else None
     if not isinstance(links, dict):
         raise ValueError("Kodik did not return video links")
@@ -125,8 +147,17 @@ def resolve_kodik(source):
     raise ValueError("Kodik did not return a supported HTTPS CDN link")
 
 
+@dataclass
+class Job:
+    source: str
+    state: str = "queued"
+    viewers: set = field(default_factory=set)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    accessed: float = field(default_factory=time.monotonic)
+
+
 class Hub:
-    def __init__(self, directory, key, encode, mode="closed", pairing=None):
+    def __init__(self, directory, key, encode, mode="closed", pairing=None, workers=2):
         self.directory = directory
         self.key = key
         self.encode = encode
@@ -134,9 +165,21 @@ class Hub:
         self.pairing = pairing
         self.lock = threading.Lock()
         self.jobs = {}
-        self.active = None
+        self.workers = {}
+        self.worker_limit = workers
         self.stopping = threading.Event()
-        self.worker = None
+
+    def start_queued(self):
+        if self.stopping.is_set():
+            return
+        for identity, job in self.jobs.items():
+            if len(self.workers) >= self.worker_limit:
+                break
+            if job.state == "queued":
+                job.state = "pending"
+                worker = threading.Thread(target=self.transcode, args=(identity, job))
+                self.workers[identity] = worker
+                worker.start()
 
     def allowed(self, address, authorization):
         if self.mode == "home":
@@ -158,69 +201,94 @@ class Hub:
             self.pairing = None
             return 200, self.key
 
-    def submit(self, source):
+    def submit(self, source, viewer=None):
         if not valid_source(source):
             return 400, None
         with self.lock:
             if self.stopping.is_set():
                 return 503, None
-            # Keep a completed job for seeks and repeated viewing. Evict it before
-            # accepting a different title so temporary disk usage stays bounded.
             for identity, job in self.jobs.items():
-                if job[0] == source and job[1] in ("pending", "ready"):
+                if job.source == source and not job.cancelled.is_set() and job.state != "failed":
+                    if len(job.viewers) >= 128 and viewer not in job.viewers:
+                        return 429, None
+                    job.viewers.add(viewer)
+                    job.accessed = time.monotonic()
                     return 200, identity
-            if self.active:
+            if sum(job.state == "queued" for job in self.jobs.values()) >= 2 * self.worker_limit:
                 return 429, None
-            for identity in self.jobs:
-                shutil.rmtree(self.directory / identity, ignore_errors=True)
-            self.jobs.clear()
+            if len(self.jobs) >= 6 * self.worker_limit:
+                now = time.monotonic()
+                candidates = [(key, job) for key, job in self.jobs.items()
+                              if job.state == "failed" or (job.state == "ready" and
+                                  (not job.viewers or now - job.accessed > 180))]
+                if not candidates:
+                    return 429, None
+                oldest = min(candidates, key=lambda item: item[1].accessed)[0]
+                del self.jobs[oldest]
+                shutil.rmtree(self.directory / oldest, ignore_errors=True)
             identity = secrets.token_hex(16)
             (self.directory / identity).mkdir()
-            self.jobs[identity] = [source, "pending"]
-            self.active = identity
-            self.worker = threading.Thread(target=self.transcode, args=(identity, source))
-            self.worker.start()
+            self.jobs[identity] = Job(source, viewers={viewer})
+            self.start_queued()
             return 200, identity
 
-    def transcode(self, identity, source):
+    def cancel(self, identity, viewer):
+        with self.lock:
+            job = self.jobs.get(identity)
+            if not job or viewer not in job.viewers:
+                return 404
+            job.viewers.remove(viewer)
+            if not job.viewers and job.state in ("queued", "pending"):
+                job.cancelled.set()
+                if job.state == "queued":
+                    del self.jobs[identity]
+                    (self.directory / identity).rmdir()
+            return 200
+
+    def transcode(self, identity, job):
         directory = self.directory / identity
         ready = False
         try:
-            media = resolve_kodik(source)
-        except HTTPError as error:
-            print(f"Home hub: provider rejected the request (HTTP {error.code})", flush=True)
-        except (OSError, ValueError, HTTPException):
+            media = resolve_kodik(job.source)
+        except (OSError, HTTPException, ValueError) as error:
+            if type(error) is ValueError and str(error).startswith("Kodik "):
+                print(f"Home hub: {error}", flush=True)
             print("Home hub: could not resolve the provider's video link", flush=True)
         else:
             try:
-                ready = self.transcode_media(directory, media)
+                if not job.cancelled.is_set():
+                    ready = self.transcode_media(directory, media, job.cancelled)
             except OSError as error:
                 print(f"Home hub: could not run the encoder or access its output ({type(error).__name__})", flush=True)
         finally:
             with self.lock:
-                self.jobs[identity][1] = "ready" if ready else "failed"
-                self.active = None
+                job.state = "ready" if ready else "failed"
+                job.accessed = time.monotonic()
+                del self.workers[identity]
+                if job.cancelled.is_set():
+                    del self.jobs[identity]
+                    shutil.rmtree(directory, ignore_errors=True)
+                self.start_queued()
             if ready:
                 print("Home hub: episode ready", flush=True)
 
-    def transcode_media(self, directory, source):
+    def transcode_media(self, directory, source, cancelled):
         args = ["-nostdin", "-hide_banner", "-loglevel", "error",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
-                "-vf", "scale=480:272:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,fps=24000/1001",
+                "-vf", "scale=trunc(min(480\\,272*dar)/2)*2:trunc(min(272\\,480/dar)/2)*2,setsar=1,fps=24000/1001",
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-profile:v", "baseline",
-                "-level:v", "3.0", "-refs", "3", "-bf", "0", "-g", "48", "-sc_threshold", "0",
+                "-level:v", "3.0", "-refs", "3", "-bf", "0", "-g", "24", "-sc_threshold", "0", "-threads", "2",
                 "-b:v", "450k", "-maxrate", "600k", "-bufsize", "1200k",
                 "-c:a", "aac", "-profile:a", "aac_low", "-ac", "2", "-ar", "44100", "-b:a", "96k",
-                "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
+                "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
                 "-hls_segment_type", "mpegts",
                 "-hls_segment_filename", str(directory / "segment%05d.ts"), str(directory / "index.m3u8")]
         deadline = time.monotonic() + JOB_TIMEOUT
 
         def should_stop():
-            if self.stopping.wait(0.25):
-                print("Home hub: conversion stopped during shutdown", flush=True)
+            if cancelled.wait(0.25) or self.stopping.is_set():
                 return True
             if time.monotonic() >= deadline:
                 print("Home hub: conversion exceeded the time limit", flush=True)
@@ -274,6 +342,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(code) != 8 or not code.isdigit():
                 return self.reply(400)
             return self.reply(*hub.redeem(code))
+        viewer = self.headers.get("X-Hikari-Viewer")
+        cancel = JOB_CANCEL.fullmatch(self.path)
+        if viewer is not None and not VIEWER_ID.fullmatch(viewer):
+            return self.reply(400)
+        if cancel:
+            if not hub.allowed(self.client_address[0], auth):
+                return self.reply(401)
+            if viewer is None or self.headers.get("Content-Length", "0") != "0":
+                return self.reply(400)
+            return self.reply(hub.cancel(cancel[1], viewer))
         if self.path != "/jobs":
             return self.reply(404)
         if not hub.allowed(self.client_address[0], auth):
@@ -284,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
         contents = self.rfile.read(int(length))
         if len(contents) != int(length) or not contents.isascii():
             return self.reply(400)
-        status, identity = hub.submit(contents.decode("ascii"))
+        status, identity = hub.submit(contents.decode("ascii"), viewer)
         self.reply(status, f"/jobs/{identity}/index.m3u8".encode() if identity else b"")
 
     def do_GET(self):
@@ -297,7 +375,9 @@ class Handler(BaseHTTPRequestHandler):
         hub = self.server.hub
         with hub.lock:
             job = hub.jobs.get(identity)
-            state = job[1] if job else "missing"
+            state = job.state if job else "missing"
+            if job:
+                job.accessed = time.monotonic()
             file = None
             directory = hub.directory / identity
             if state == "ready" or (state == "pending" and self.headers.get("X-Hikari-Progressive") == "1"
@@ -307,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     pass
         if not file:
-            return self.reply({"pending": 503, "failed": 502}.get(state, 404))
+            return self.reply({"queued": 503, "pending": 503, "failed": 502}.get(state, 404))
         with file:
             size = os.fstat(file.fileno()).st_size
             start = 0
@@ -328,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+
     def get_request(self):
         connection, address = super().get_request()
         connection.settimeout(10)
@@ -369,12 +451,12 @@ def prepare_pairing(state, host, issue_certificate, mode="home", tls_certificate
     return key.encode("ascii"), context
 
 
-def serve(state, host, pairing, encode, stop, mode="home", pin=None):
+def serve(state, host, pairing, encode, stop, mode="home", pin=None, workers=2):
     key, context = pairing
     port = 8443 if mode == "home" else 443 if context else 8080
     with tempfile.TemporaryDirectory(prefix="jobs-", dir=state) as directory, Server((host, port), Handler) as server:
         pairing_code = (pin, time.monotonic() + 300, 5) if pin else None
-        server.hub = Hub(Path(directory), key, encode, mode, pairing_code)
+        server.hub = Hub(Path(directory), key, encode, mode, pairing_code, workers)
         if context:
             server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         print(f"Hikari hub ({mode}) listening on {host}:{port}", flush=True)
@@ -389,8 +471,8 @@ def serve(state, host, pairing, encode, stop, mode="home", pin=None):
         finally:
             with server.hub.lock:
                 server.hub.stopping.set()
-                worker = server.hub.worker
-            if worker:
+                active = list(server.hub.workers.values())
+            for worker in active:
                 worker.join()
 
 
@@ -465,7 +547,7 @@ def main():
     host = str(args.host)
     try:
         pairing = prepare_pairing(args.state, host, openssl_certificate, args.mode, args.certificate, args.private_key)
-        serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False, args.mode, pairing_code(args))
+        serve(args.state, host, pairing, process_encoder("ffmpeg"), lambda: False, args.mode, pairing_code(args), args.workers)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Home hub: {error}\n")
 
@@ -475,6 +557,7 @@ def hub_options(parser):
     parser.add_argument("--certificate", type=Path, help="public HTTPS certificate with chain (PEM)")
     parser.add_argument("--private-key", type=Path, help="private key for the public HTTPS certificate (PEM)")
     parser.add_argument("--pair-code", action="store_true", help="issue a one-time code at startup in closed mode")
+    parser.add_argument("--workers", type=int, choices=range(1, 9), default=2, help="parallel video conversions (default: 2)")
     return parser
 
 

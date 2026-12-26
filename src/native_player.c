@@ -43,6 +43,11 @@ typedef struct {
     uint64_t started;
     int prefix, submitted;
     int needs_hub;
+    char hub_path[64], hub_viewer[33];
+    int wide, picture_ready;
+    unsigned sar_num, sar_den;
+    uint64_t hud_until;
+    atomic_int growing;
     const HomeHub *hub;
     atomic_uint duration;
 } Player;
@@ -52,6 +57,20 @@ static uint64_t now(void)
     return sceKernelGetSystemTimeWide();
 }
 
+static void present(Player *p, int paused)
+{
+    char status[96];
+    unsigned duration = atomic_load(&p->duration), position = p->position / 1000, end = duration / 1000;
+    int visible = paused || now() < p->hud_until;
+    if (visible)
+        snprintf(status, sizeof(status), "%02u:%02u / %02u:%02u%s    %s    %s", position / 60, position % 60,
+                 end / 60, end % 60, atomic_load(&p->growing) ? " +" : "", paused ? "PAUSE" : "PLAY",
+                 p->wide ? "16:9" : "AUTO");
+    unsigned progress = duration ? (uint64_t)p->position * 456 / duration : 0;
+    decoder_present(p->codec, p->sar_num ? p->sar_num : 1, p->sar_den ? p->sar_den : 1,
+                    p->wide, visible ? status : NULL, progress > 456 ? 456 : progress);
+}
+
 static int controls(Player *p)
 {
     SceCtrlData pad;
@@ -59,16 +78,23 @@ static int controls(Player *p)
     unsigned pressed = pad.Buttons & ~p->buttons;
     p->buttons = pad.Buttons;
     if (pressed & PSP_CTRL_CIRCLE) return p->command = EXIT;
+    if (pressed & PSP_CTRL_SQUARE) p->hud_until = p->hud_until > now() ? 0 : now() + 5000000;
+    if (pressed & PSP_CTRL_TRIANGLE) {
+        p->wide = !p->wide;
+        p->hud_until = now() + 5000000;
+    }
     unsigned duration = atomic_load(&p->duration);
     if (duration && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
         unsigned ms = p->position;
         if (pressed & PSP_CTRL_LEFT) ms = ms > 10000 ? ms - 10000 : 0;
         else ms += 10000;
         p->target = ms < duration ? ms : duration - 1;
+        p->hud_until = now() + 5000000;
         return p->command = SEEK;
     }
     if (pressed & (PSP_CTRL_CROSS | PSP_CTRL_START)) {
         uint64_t pause = now();
+        if (p->picture_ready) present(p, 1);
         do {
             sceKernelDelayThread(16000);
             if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) continue;
@@ -77,6 +103,7 @@ static int controls(Player *p)
             if (pressed & PSP_CTRL_CIRCLE) return p->command = EXIT;
         } while (!(pressed & (PSP_CTRL_CROSS | PSP_CTRL_START)));
         if (p->clock) p->clock += now() - pause;
+        p->hud_until = now() + 5000000;
     }
     return 0;
 }
@@ -194,6 +221,7 @@ static int open_playlist(Player *p, const char *url, char *buffer, unsigned mini
             next.end = body + length;
             next.body = next.cursor = body + 8;
             p->playlist = next;
+            atomic_store(&p->growing, next.growing);
             atomic_store(&p->duration, next.duration);
             return 0;
         }
@@ -278,9 +306,11 @@ static int show(Player *p, int count)
         }
         uint64_t converted = now();
         p->convert_us += converted - before;
-        decoder_present(p->codec);
-        p->display_us += now() - converted;
         p->position = p->start + time / 1000;
+        if (!p->result->frames) p->hud_until = now() + 5000000;
+        p->picture_ready = 1;
+        present(p, 0);
+        p->display_us += now() - converted;
         p->result->position = p->position / 1000;
         ++p->result->frames;
         if (p->result->frames == 1 || !(p->result->frames % 120)) {
@@ -316,6 +346,10 @@ static int sample(void *context, int type, const unsigned char *data, size_t siz
                    p->frame.profile, p->frame.level, p->frame.width, p->frame.height, p->frame.references);
         p->needs_hub = 1;
         return -1;
+    }
+    if (!p->prefix) {
+        p->sar_num = p->frame.sar_num;
+        p->sar_den = p->frame.sar_den;
     }
     if (!p->frame.size) return 0;
     if (!p->submitted && !p->frame.key) return 0;
@@ -506,6 +540,7 @@ static int run_mp4(Player *p, const char *url)
         goto done;
     }
     AVStream *track = format->streams[video];
+    AVRational sar = av_guess_sample_aspect_ratio(format, track, NULL);
     int64_t duration = format->duration;
     if (duration == AV_NOPTS_VALUE && track->duration != AV_NOPTS_VALUE)
         duration = av_rescale_q(track->duration, track->time_base, AV_TIME_BASE_Q);
@@ -519,6 +554,8 @@ static int run_mp4(Player *p, const char *url)
                    p->frame.level, p->frame.width, p->frame.height, p->frame.references);
         goto done;
     }
+    p->sar_num = sar.num > 0 && sar.den > 0 ? (unsigned)sar.num : p->frame.sar_num;
+    p->sar_den = sar.num > 0 && sar.den > 0 ? (unsigned)sar.den : p->frame.sar_den;
     AVRational rate = track->avg_frame_rate;
     if (rate.den > 0 && (int64_t)rate.num > (int64_t)rate.den * 30) {
         p->needs_hub = 1;
@@ -585,11 +622,12 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     if (hub) {
         char path[64], *cursor = path;
         HttpResponse response;
-        if (https_hub_submit(p->net, hub->key, url, collect, &cursor, sizeof(path) - 1, &response)) goto done;
+        if (https_hub_submit(p->net, hub->key, url, collect, &cursor, sizeof(path) - 1, &response, p->hub_viewer)) goto done;
         *cursor = 0;
         static const char suffix[] = "/index.m3u8";
         if (response.length != 6 + 32 + sizeof(suffix) - 1 || strncmp(path, "/jobs/", 6) ||
             strspn(path + 6, "0123456789abcdef") != 32 || strcmp(path + 38, suffix)) goto done;
+        strcpy(p->hub_path, path);
         snprintf(hub_url, sizeof(hub_url), "https://%s%s", hub->host, path);
         url = hub_url;
     }
@@ -598,7 +636,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     do {
         rc = -1;
         p->command = p->pending = p->queued = 0;
-        p->submitted = 0;
+        p->submitted = p->picture_ready = 0;
         p->first_pts = p->first_audio_pts = UINT64_MAX;
         p->last_pts = p->clock = p->audio_time = 0;
         p->codec = decoder_create();
@@ -627,6 +665,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     result->completed = !rc && !p->command && result->frames > 0;
     if (!result->frames && p->command != EXIT) rc = -1;
 done:
+    if (hub && p->net && p->hub_path[0]) https_hub_release(p->net, hub->key, p->hub_path, p->hub_viewer);
     result->duration = atomic_load(&p->duration);
     if (p->command == EXIT) rc = 0;
     else if (p->needs_hub) rc = NATIVE_NEEDS_HUB;
