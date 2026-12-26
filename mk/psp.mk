@@ -2,7 +2,7 @@ TARGET := hikari_net_test
 SOURCE_ROOT := ../../src
 CERTIFICATE := ../../assets/certs/isrg-root-x1.pem
 OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o catalog_ui.o ui_font.o ui_font_data.o artwork.o settings.o diagnostics.o playback.o playback_url.o native_hls.o native_ts.o native_imports.o native_codec.o native_avc.o native_player.o native_software.o
-OBJS += home_hubs.o power_state.o
+OBJS += home_hubs.o power_state.o catalog_disk.o
 
 vpath %.c $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 vpath %.S $(SOURCE_ROOT) $(SOURCE_ROOT)/net

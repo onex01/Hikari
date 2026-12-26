@@ -5,6 +5,7 @@
 #include "native_ts.h"
 #include "native_avc.h"
 #include "home_hubs.h"
+#include "catalog_disk.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -406,8 +407,37 @@ static void demux_tests(void)
     assert(avc_sample(&frame, expected, sizeof(expected) - 1, 4) < 0);
 }
 
+static void catalog_disk_tests(void)
+{
+    char dir[] = "hikari-cache-XXXXXX";
+    assert(mkdtemp(dir));
+    char executable[128], path[128];
+    snprintf(executable, sizeof(executable), "%s/EBOOT.PBP", dir);
+    const char entry[] = "cached data";
+    char result[sizeof(entry)];
+    catalog_disk_write(executable, 42, 0, entry, sizeof(entry));
+    catalog_disk_write(executable, 42, 5, entry, sizeof(entry));
+    assert(catalog_disk_read(executable, 43, 0, result, sizeof(result)) != 0);
+    assert(catalog_disk_read(executable, 42, 0, result, sizeof(result)) == 0);
+    assert(!memcmp(result, entry, sizeof(result)));
+    assert(catalog_disk_read(executable, 42, 37, result, sizeof(result)) != 0);
+    assert(catalog_disk_read(executable, 42, 5, result, sizeof(result)) == 0);
+    snprintf(path, sizeof(path), "%s/cache/catalog/06.dat", dir);
+    FILE *file = fopen(path, "ab");
+    assert(file && fputc('x', file) != EOF && fclose(file) == 0);
+    assert(catalog_disk_read(executable, 42, 5, result, sizeof(result)) != 0);
+    catalog_disk_clear(executable);
+    assert(catalog_disk_read(executable, 42, 0, result, sizeof(result)) != 0);
+    snprintf(path, sizeof(path), "%s/cache/catalog", dir);
+    assert(rmdir(path) == 0);
+    snprintf(path, sizeof(path), "%s/cache", dir);
+    assert(rmdir(path) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void)
 {
+    catalog_disk_tests();
     hub_settings_tests();
     http_keep_alive_tests();
     http_range_tests();

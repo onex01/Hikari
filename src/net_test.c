@@ -3,6 +3,7 @@
 #include "psp_net.h"
 #include "api.h"
 #include "catalog_ui.h"
+#include "catalog_disk.h"
 #include "osk.h"
 #include "artwork.h"
 #include "diagnostics.h"
@@ -235,6 +236,11 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         profile_id_save(executable, token, profile->id);
     }
     active_profile_id = profile->id;
+    if (!catalog_disk_read(executable, active_profile_id, 0, catalog, sizeof(*catalog)) &&
+        catalog->count <= CATALOG_LIMIT && !catalog->unavailable) {
+        report("Catalog disk cache: %u releases", (unsigned)catalog->count);
+        return 0;
+    }
     cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, API_READ);
     int code;
     if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
@@ -247,7 +253,10 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         catalog->truncated = 0;
         catalog->unavailable = 1;
         report("Discover is unavailable; other tabs can still be opened.");
-    } else hikari_log("Catalog ready: %u releases", (unsigned int)catalog->count);
+    } else {
+        hikari_log("Catalog ready: %u releases", (unsigned int)catalog->count);
+        catalog_disk_write(executable, active_profile_id, 0, catalog, sizeof(*catalog));
+    }
     hikari_log_sync();
     return 0;
 }
@@ -306,11 +315,17 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
 
 static int load_details(const char *token, int id, ReleaseDetails *details)
 {
+    if (!catalog_disk_read(settings.executable, active_profile_id, id, details, sizeof(*details)) &&
+        details->release.id == id && details->screenshot_count <= MAX_SCREENSHOTS) {
+        hikari_log("Catalog disk cache: release %d", id);
+        return 0;
+    }
     char route[96];
     snprintf(route, sizeof(route), "/release/%d", id);
     cJSON *root = authenticated_request("Release", route, token, NULL, 1, API_READ);
     int rc = api_release_details(root, id, details);
     cJSON_Delete(root);
+    if (!rc) catalog_disk_write(settings.executable, active_profile_id, id, details, sizeof(*details));
     return rc;
 }
 
@@ -341,6 +356,10 @@ static int change_bookmark(const char *token, int id, int old_status, int new_st
     int code;
     int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
     cJSON_Delete(root);
+    if (!rc) {
+        catalog_disk_forget(settings.executable, id);
+        catalog_disk_forget(settings.executable, 0);
+    }
     return rc;
 }
 
@@ -529,6 +548,7 @@ int main(int argc, char *argv[])
             artwork_stop();
             if (ui_status < 0) report("Could not initialize the UI font.");
             if (ui_status != UI_LOGOUT) break;
+            catalog_disk_clear(executable);
             secret_clear(token, sizeof(token));
             secret_clear(&catalog, sizeof(catalog));
             active_profile_id = 0;
