@@ -5,6 +5,7 @@
 #include "catalog_ui.h"
 #include "catalog_disk.h"
 #include "osk.h"
+#include "catalog_shutdown.h"
 #include "artwork.h"
 #include "diagnostics.h"
 #include "power_state.h"
@@ -23,8 +24,21 @@ PSP_MAIN_THREAD_STACK_SIZE_KB(64);
 PSP_HEAP_SIZE_KB(12288);
 
 static Settings settings;
-static int active_profile_id;
+static int active_profile_id, disk_cache_quarantined;
 static int wifi_profile, wifi_active;
+/* Main owns Wi-Fi/TLS during startup; reset before starting any catalog worker. */
+static int startup_owner, startup_network_failed;
+static int restore_wifi(void);
+
+static int startup_network_ready(void)
+{
+    if (!startup_owner) return 0;
+    if (startup_network_failed || power_state_connect_startup(wifi_active, restore_wifi) < 0) {
+        startup_network_failed = 1;
+        return -1;
+    }
+    return 0;
+}
 
 static void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -43,7 +57,7 @@ static int exit_callback(int arg1, int arg2, void *context)
     (void)arg1;
     (void)arg2;
     (void)context;
-    sceKernelExitGame();
+    power_state_request_exit();
     return 0;
 }
 
@@ -53,28 +67,55 @@ static int exit_thread(SceSize args, void *argp)
     (void)argp;
     SceUID callback = sceKernelCreateCallback("Hikari Exit", exit_callback, NULL);
     power_state_register();
-    if (callback >= 0 && sceKernelRegisterExitCallback(callback) >= 0)
-        sceKernelSleepThreadCB();
+    if (callback < 0 || sceKernelRegisterExitCallback(callback) < 0) {
+        hikari_log("System exit callback unavailable");
+        if (callback >= 0) sceKernelDeleteCallback(callback);
+    }
+    /* Keep servicing power notifications even if HOME registration failed. */
+    for (;;) sceKernelSleepThreadCB();
     return 0;
 }
 
-/* Never log path, form, response bodies or JSON parser error pointers. */
-static cJSON *request_json(const char *stage, const char *path, const char *form, int quiet, ApiRequest kind)
+typedef struct {
+    ApiRequest kind;
+    const char *path, *form;
+    HttpResponse response;
+    char *body;
+    char diagnostic[160];
+    int attempted, transport_rc;
+} JsonRequest;
+
+static int request_json_transport(void *context)
 {
+    JsonRequest *request = context;
+    request->attempted = 1;
+    request->transport_rc = https_api_request(request->kind, request->path, request->form, &request->response,
+                                             request->body, HTTP_BODY_LIMIT, request->diagnostic, sizeof(request->diagnostic));
+    /* An authenticated HTTPS status line already establishes a denial. A
+       truncated error body must not make startup replay the denied request. */
+    return api_http_auth_denied(request->response.status) ? 0 : request->transport_rc;
+}
+
+/* Never log path, form, response bodies or JSON parser error pointers. */
+static cJSON *request_json(const char *stage, const char *path, const char *form, int quiet, ApiRequest kind,
+                           int retry_startup_read, int *http_status)
+{
+    if (http_status) *http_status = 0;
     void (*message)(const char *, ...) = quiet ? hikari_log : report;
     char *body = malloc(HTTP_BODY_LIMIT + 1);
     if (!body) { message("%s: out of memory", stage); return NULL; }
     diagnostics_sample_heap();
-    HttpResponse response;
-    char diagnostic[160];
-    int rc = https_api_request(kind, path, form, &response, body, HTTP_BODY_LIMIT,
-                               diagnostic, sizeof(diagnostic));
-    message("%s: transport %d, HTTP %d", stage, rc, response.status);
-    if (rc != 0) message("%s", diagnostic);
+    JsonRequest request = { .kind = kind, .path = path, .form = form, .body = body };
+    int rc = startup_owner ? power_state_request_startup(startup_network_ready, request_json_transport,
+                                                          &request, retry_startup_read) : request_json_transport(&request);
+    if (request.attempted) rc = request.transport_rc;
+    message("%s: transport %d, HTTP %d", stage, rc, request.response.status);
+    if (http_status) *http_status = request.response.status;
+    if (rc != 0 && request.attempted) message("%s", request.diagnostic);
     cJSON *root = NULL;
-    if (rc == 0 && response.status == 200 && response.is_json) {
-        body[response.length] = '\0';
-        root = api_json_parse(body, response.length);
+    if (rc == 0 && request.response.status == 200 && request.response.is_json) {
+        body[request.response.length] = '\0';
+        root = api_json_parse(body, request.response.length);
         if (!root) message("%s: invalid JSON or memory limit", stage);
     }
     diagnostics_sample_heap();
@@ -83,18 +124,32 @@ static cJSON *request_json(const char *stage, const char *path, const char *form
     return root;
 }
 
-static cJSON *authenticated_request(const char *stage, const char *route, const char *token,
-                                    const char *body, int quiet, ApiRequest kind)
+static cJSON *authenticated_request_status(const char *stage, const char *route, const char *token,
+                                           const char *body, int quiet, ApiRequest kind, int *http_status)
 {
+    if (http_status) *http_status = 0;
     char encoded[TOKEN_CAPACITY * 3], path[TOKEN_CAPACITY * 3 + 128];
     if (url_encode(token, encoded, sizeof(encoded))) return NULL;
     int length = snprintf(path, sizeof(path), "%s%ctoken=%s", route, strchr(route, '?') ? '&' : '?', encoded);
     cJSON *root = NULL;
     if (length >= 0 && (size_t)length < sizeof(path))
-        root = request_json(stage, path, body, quiet, kind);
+        root = request_json(stage, path, body, quiet, kind, 1, http_status);
     secret_clear(encoded, sizeof(encoded));
     secret_clear(path, sizeof(path));
     return root;
+}
+
+static cJSON *authenticated_request(const char *stage, const char *route, const char *token,
+                                    const char *body, int quiet, ApiRequest kind)
+{
+    return authenticated_request_status(stage, route, token, body, quiet, kind, NULL);
+}
+
+static int auth_denied(const cJSON *root, int http_status)
+{
+    int code = -1;
+    api_code(root, &code);
+    return api_response_auth_denied(http_status, code);
 }
 
 static int check_token(const char *token, Profile *profile)
@@ -102,29 +157,61 @@ static int check_token(const char *token, Profile *profile)
     cJSON *root = authenticated_request("Verify login", "/profile/info", token, NULL, 0, API_READ);
     int code = -1;
     int parsed = api_code(root, &code);
-    if (parsed == 0 && code == 0) api_profile(root, profile);
+    const cJSON *own = cJSON_GetObjectItemCaseSensitive(root, "is_my_profile");
+    int valid = parsed == 0 && code == 0 && (!own || cJSON_IsTrue(own));
+    if (valid) api_profile(root, profile);
     cJSON_Delete(root);
     if (parsed == 0) report("Verify login: API code %d", code);
-    return parsed == 0 && code == 0 ? 0 : -1;
+    return valid ? 0 : -1;
 }
 
-static int fetch_profile(const char *token, int id, Profile *profile)
+static ProfileVerification fetch_profile(const char *token, int id, Profile *profile)
 {
     char route[64];
     snprintf(route, sizeof(route), "/profile/%d", id);
-    cJSON *root = authenticated_request("Profile", route, token, NULL, 1, API_READ);
-    const cJSON *self = cJSON_GetObjectItemCaseSensitive(root, "is_my_profile");
-    int own_profile = cJSON_IsTrue(self);
-    Profile candidate = *profile;
-    candidate.id = 0;
-    int rc = api_profile(root, &candidate);
+    int http_status;
+    cJSON *root = authenticated_request_status("Profile", route, token, NULL, 1, API_READ, &http_status);
+    ProfileVerification verification = api_http_auth_denied(http_status) ? PROFILE_AUTH_REQUIRED :
+        api_own_profile(root, id, profile);
     cJSON_Delete(root);
-    if (rc == 0 && candidate.id == id && own_profile) {
-        *profile = candidate;
-        active_profile_id = id;
-        return 0;
+    return verification;
+}
+
+static void bind_profile(int confirmed_id)
+{
+    if (!confirmed_id && active_profile_id > 0) disk_cache_quarantined = 1;
+    active_profile_id = confirmed_id;
+}
+
+static cJSON *catalog_request(const char *stage, const char *route, const char *token,
+                             const char *body, int quiet, ApiRequest kind, int *http_status)
+{
+    return active_profile_id > 0 ? authenticated_request_status(stage, route, token, body, quiet, kind, http_status) :
+        request_json(stage, route, body, quiet, kind, 1, http_status);
+}
+
+static int load_discovery(const char *token, Catalog *catalog)
+{
+    int http_status;
+    cJSON *root = catalog_request("Catalog", "/discover/hub", token, NULL, 0, API_READ, &http_status);
+    int denied = active_profile_id > 0 && auth_denied(root, http_status);
+    int code;
+    if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
+    int rc = api_catalog(root, catalog);
+    cJSON_Delete(root);
+    hikari_log("JSON allocation peak: %u bytes (limit %u)",
+               (unsigned int)api_json_peak(), JSON_MEMORY_LIMIT);
+    if (rc) {
+        catalog->count = 0;
+        catalog->truncated = 0;
+        catalog->unavailable = 1;
+        report("Discover is unavailable; other tabs can still be opened.");
+    } else {
+        hikari_log("Catalog ready: %u releases", (unsigned int)catalog->count);
+        if (active_profile_id > 0) catalog_disk_write(settings.executable, active_profile_id, 0, catalog, sizeof(*catalog));
     }
-    return -1;
+    hikari_log_sync();
+    return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
 static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
@@ -147,12 +234,11 @@ static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
     if (url_encode(login, encoded_login, sizeof(encoded_login)) ||
         url_encode(password, encoded_password, sizeof(encoded_password))) goto done;
     snprintf(form, sizeof(form), "login=%s&password=%s", encoded_login, encoded_password);
-    startup_screen(&settings, "Проверяем вход", "Verifying sign-in", 0);
-    cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, API_FORM);
+    startup_screen(&settings, "Проверяем вход", "Verifying sign-in", 0, NULL);
+    cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, API_FORM, 0, NULL);
     int code;
     if (api_code(root, &code) == 0) report("Sign in: API code %d", code);
     rc = api_login_token(root, token);
-    if (rc == 0) api_profile(root, &candidate);
     cJSON_Delete(root);
 done:
     secret_clear(login, sizeof(login));
@@ -169,29 +255,27 @@ done:
     return rc;
 }
 
-static void resolve_profile(const char *token, Profile *profile)
+static int resolve_profile_hint(const char *token)
 {
     cJSON *root = authenticated_request("Own login", "/profile/preference/login/info", token, "", 1, API_FORM);
-    Profile candidate = *profile;
+    Profile candidate = {0};
     int rc = api_profile(root, &candidate);
     cJSON_Delete(root);
-    if (rc || !candidate.login[0]) return;
-    if (candidate.id > 0) {
-        fetch_profile(token, candidate.id, profile);
-        return;
-    }
+    if (rc) return 0;
+    if (candidate.id > 0) return candidate.id;
+    if (!candidate.login[0]) return 0;
     cJSON *query = cJSON_CreateObject();
     char *body = NULL;
     if (query && cJSON_AddStringToObject(query, "query", candidate.login) &&
         cJSON_AddNumberToObject(query, "searchBy", 0)) body = cJSON_PrintUnformatted(query);
     cJSON_Delete(query);
-    if (!body) return;
+    if (!body) return 0;
     root = authenticated_request("Find own profile", "/search/profiles/0", token, body, 1, API_SEARCH_JSON);
     secret_clear(body, strlen(body));
     cJSON_free(body);
     int id = api_profile_search_id(root, candidate.login);
     cJSON_Delete(root);
-    if (id > 0) fetch_profile(token, id, profile);
+    return id;
 }
 
 static int load_catalog(const char *executable, Catalog *catalog, char token[TOKEN_CAPACITY], Profile *profile)
@@ -200,70 +284,63 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
         "Token file loaded.", "Token file not found.", "Token file read error.",
         "Token file is empty or invalid.", "Cannot determine EBOOT directory."
     };
+    bind_profile(0);
+    disk_cache_quarantined = 0; /* New login; no personal read until verified. */
+    *profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+    Profile candidate = *profile;
     int file = token_file_read(executable, token);
     report("%s", file_messages[file]);
-    int authenticated = file == TOKEN_FILE_OK && check_token(token, profile) == 0;
-    if (authenticated && profile->id <= 0) {
-        int saved_id = profile_id_load(executable, token);
-        if (saved_id > 0) fetch_profile(token, saved_id, profile);
-    }
+    int authenticated = file == TOKEN_FILE_OK && check_token(token, &candidate) == 0;
     if (!authenticated) {
         https_api_close();
         if (file == TOKEN_FILE_OK) report("Token rejected or verification unavailable.");
         secret_clear(token, TOKEN_CAPACITY);
         const char *ru = "Войти в Anixart", *en = "Sign in to Anixart";
-        while (!authenticated && startup_screen(&settings, ru, en, 1) == 0) {
+        while (!authenticated && !startup_network_failed && startup_screen(&settings, ru, en, 1, startup_network_ready) == 0) {
             secret_clear(token, TOKEN_CAPACITY);
-            authenticated = sign_in(token, profile) == 0;
+            authenticated = sign_in(token, &candidate) == 0;
             ru = "Вход не подтверждён";
             en = "Sign-in wasn't completed";
         }
         if (authenticated) {
             int saved = token_file_save(executable, token);
             if (saved == 0) {
-                profile_id_save(executable, token, profile->id);
                 report("Session token saved.");
             }
             else report("Could not save session token: %d (current session active)", saved);
         }
     }
-    if (!authenticated) return -1;
-    if (profile->id <= 0) resolve_profile(token, profile);
+    if (!authenticated || startup_network_failed || power_state_exit_requested()) return -1;
+    int hint = candidate.id;
+    if (hint <= 0) hint = profile_id_load(executable, token);
+    if (hint <= 0) hint = resolve_profile_hint(token);
+    /* The token response and saved ID are hints, not permission to use personal data. */
+    if (hint > 0 && fetch_profile(token, hint, &candidate) == PROFILE_CONFIRMED) {
+        *profile = candidate;
+        bind_profile(profile->id);
+        profile_id_save(executable, token, active_profile_id);
+    } else report("Own profile not confirmed; personal data and playback disabled.");
     report("Login verified.");
-    startup_screen(&settings, "Загружаем обзор", "Loading discovery", 0);
-    if (profile->id > 0) {
-        if (active_profile_id != profile->id) fetch_profile(token, profile->id, profile);
-        profile_id_save(executable, token, profile->id);
-    }
-    active_profile_id = profile->id;
-    if (!catalog_disk_read(executable, active_profile_id, 0, catalog, sizeof(*catalog)) &&
+    startup_screen(&settings, "Загружаем обзор", "Loading discovery", 0, NULL);
+    if (active_profile_id > 0 && !disk_cache_quarantined &&
+        !catalog_disk_read(executable, active_profile_id, 0, catalog, sizeof(*catalog)) &&
         catalog->count <= CATALOG_LIMIT && !catalog->unavailable) {
         report("Catalog disk cache: %u releases", (unsigned)catalog->count);
-        return 0;
+        return startup_network_ready();
     }
-    cJSON *root = authenticated_request("Catalog", "/discover/hub", token, NULL, 0, API_READ);
-    int code;
-    if (api_code(root, &code) == 0) report("Catalog: API code %d", code);
-    int rc = api_catalog(root, catalog);
-    cJSON_Delete(root);
-    hikari_log("JSON allocation peak: %u bytes (limit %u)",
-               (unsigned int)api_json_peak(), JSON_MEMORY_LIMIT);
-    if (rc) {
-        catalog->count = 0;
-        catalog->truncated = 0;
-        catalog->unavailable = 1;
-        report("Discover is unavailable; other tabs can still be opened.");
-    } else {
-        hikari_log("Catalog ready: %u releases", (unsigned int)catalog->count);
-        catalog_disk_write(executable, active_profile_id, 0, catalog, sizeof(*catalog));
+    if (load_discovery(token, catalog) == CATALOG_AUTH_REQUIRED) {
+        bind_profile(0);
+        *profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+        secret_clear(catalog, sizeof(*catalog));
+        load_discovery(token, catalog); /* Anonymous overview, never reuse private cache. */
     }
-    hikari_log_sync();
-    return 0;
+    return startup_network_ready();
 }
 
 static int load_page(const char *token, enum LibraryList list, int page, const char *query,
                      Catalog *catalog, int *has_next, int *total)
 {
+    if ((list <= HISTORY || list == MORE_RECOMMENDED) && active_profile_id <= 0) return -1;
     char route[96];
     char *body = NULL;
     const char *post = NULL;
@@ -300,40 +377,50 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     const char *stage = list == SEARCH ? "Search" : list == FAVORITES ? "Favorites" :
                         list == HISTORY ? "History" : list >= MORE_RECOMMENDED ? "Discovery page" : "Bookmarks";
     hikari_log("%s: list %d, page %d", stage, list, page);
-    cJSON *root = authenticated_request(stage, route, token, post, 1, kind);
+    int http_status;
+    cJSON *root = catalog_request(stage, route, token, post, 1, kind, &http_status);
     cJSON_free(body);
     int code;
     if (api_code(root, &code) == 0) hikari_log("%s: API code %d", stage, code);
+    int denied = active_profile_id > 0 && auth_denied(root, http_status);
     int rc = api_catalog_page(root, catalog, page, has_next, total);
     /* /filter reports the size of this page as total_count, even on later pages. */
     if (rc == 0 && list == MORE_RELEASES) *has_next = catalog->count >= 25;
     cJSON_Delete(root);
     if (rc == 0) hikari_log("%s: %u releases, next=%d", stage, (unsigned int)catalog->count, *has_next);
     hikari_log_sync();
-    return rc;
+    return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
 static int load_details(const char *token, int id, ReleaseDetails *details)
 {
-    if (!catalog_disk_read(settings.executable, active_profile_id, id, details, sizeof(*details)) &&
+    if (active_profile_id > 0 && !disk_cache_quarantined &&
+        !catalog_disk_read(settings.executable, active_profile_id, id, details, sizeof(*details)) &&
         details->release.id == id && details->screenshot_count <= MAX_SCREENSHOTS) {
         hikari_log("Catalog disk cache: release %d", id);
         return 0;
     }
     char route[96];
     snprintf(route, sizeof(route), "/release/%d", id);
-    cJSON *root = authenticated_request("Release", route, token, NULL, 1, API_READ);
+    int http_status;
+    cJSON *root = catalog_request("Release", route, token, NULL, 1, API_READ, &http_status);
+    int denied = active_profile_id > 0 && auth_denied(root, http_status);
     int rc = api_release_details(root, id, details);
     cJSON_Delete(root);
-    if (!rc) catalog_disk_write(settings.executable, active_profile_id, id, details, sizeof(*details));
-    return rc;
+    if (!rc && active_profile_id > 0) catalog_disk_write(settings.executable, active_profile_id, id, details, sizeof(*details));
+    return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
 static int load_comments(const char *token, int id, int page, ReleaseComment *comments, size_t capacity)
 {
     char route[96];
     snprintf(route, sizeof(route), "/release/comment/all/%d/%d", id, page);
-    cJSON *root = authenticated_request("Comments", route, token, NULL, 1, API_READ);
+    int http_status;
+    cJSON *root = catalog_request("Comments", route, token, NULL, 1, API_READ, &http_status);
+    if (active_profile_id > 0 && auth_denied(root, http_status)) {
+        cJSON_Delete(root);
+        return CATALOG_AUTH_REQUIRED;
+    }
     int result = 0;
     while ((size_t)result < capacity) {
         int rc = api_release_comment(root, (size_t)result, &comments[result]);
@@ -347,12 +434,15 @@ static int load_comments(const char *token, int id, int page, ReleaseComment *co
 
 static int change_bookmark(const char *token, int id, int old_status, int new_status)
 {
+    if (active_profile_id <= 0) return -1;
     if (new_status == old_status && new_status >= 0) return 0;
     if (new_status < 0 || new_status > 5 || (new_status == 0 && (old_status < 1 || old_status > 5))) return -1;
     char route[96];
     snprintf(route, sizeof(route), "/profile/list/%s/%d/%d", new_status ? "add" : "delete",
              new_status ? new_status : old_status, id);
-    cJSON *root = authenticated_request("Update bookmark", route, token, NULL, 1, API_FORM);
+    int http_status;
+    cJSON *root = authenticated_request_status("Update bookmark", route, token, NULL, 1, API_FORM, &http_status);
+    int denied = auth_denied(root, http_status);
     int code;
     int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
     cJSON_Delete(root);
@@ -360,11 +450,12 @@ static int change_bookmark(const char *token, int id, int old_status, int new_st
         catalog_disk_forget(settings.executable, id);
         catalog_disk_forget(settings.executable, 0);
     }
-    return rc;
+    return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
 static int video_choices(const char *token, Playback *video)
 {
+    if (active_profile_id <= 0) return -1;
     char path[96];
     const char *array, *key;
     if (video->level == VIDEO_DUB) {
@@ -380,7 +471,12 @@ static int video_choices(const char *token, Playback *video)
         array = "episodes";
         key = "position";
     }
-    cJSON *root = authenticated_request("Episode list", path, token, NULL, 1, API_READ);
+    int http_status;
+    cJSON *root = authenticated_request_status("Episode list", path, token, NULL, 1, API_READ, &http_status);
+    if (auth_denied(root, http_status)) {
+        cJSON_Delete(root);
+        return CATALOG_AUTH_REQUIRED;
+    }
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, array);
     int code, count = 0;
     if (api_code(root, &code) != 0 || code != 0 || !cJSON_IsArray(items)) count = -1;
@@ -391,7 +487,7 @@ static int video_choices(const char *token, Playback *video)
             if (!cJSON_IsNumber(id) || id->valueint < 0 || id->valuedouble != id->valueint) continue;
             const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
             VideoChoice *choice = &video->choices[count++];
-            choice->id = id->valueint;
+            *choice = (VideoChoice){ .id = id->valueint };
             if (cJSON_IsString(name) && *name->valuestring) utf8_copy(choice->name, sizeof(choice->name), name->valuestring);
             else snprintf(choice->name, sizeof(choice->name), "#%d", choice->id);
             if (count == VIDEO_CHOICES) break;
@@ -403,9 +499,15 @@ static int video_choices(const char *token, Playback *video)
 
 static int video_url(const char *token, const Playback *video, char url[VIDEO_URL_SIZE])
 {
+    if (active_profile_id <= 0) return VIDEO_SOURCE_ERROR;
     char path[96], provider[VIDEO_URL_SIZE];
     snprintf(path, sizeof(path), "/episode/target/%d/%d/%d", video->release, video->source, video->episode);
-    cJSON *root = authenticated_request("Episode target", path, token, NULL, 1, API_READ);
+    int http_status;
+    cJSON *root = authenticated_request_status("Episode target", path, token, NULL, 1, API_READ, &http_status);
+    if (auth_denied(root, http_status)) {
+        cJSON_Delete(root);
+        return CATALOG_AUTH_REQUIRED;
+    }
     const cJSON *episode = cJSON_GetObjectItemCaseSensitive(root, "episode");
     const cJSON *link = cJSON_GetObjectItemCaseSensitive(episode, "url");
     int code, valid = api_code(root, &code) == 0 && code == 0 && cJSON_IsString(link) && playback_url_valid(link->valuestring);
@@ -437,34 +539,33 @@ static int video_url(const char *token, const Playback *video, char url[VIDEO_UR
     return VIDEO_OK;
 }
 
-static int launch_video(const char *url, const Playback *video, int *started)
+static int launch_video(const char *url, const Playback *video, PlaybackStarted started, void *context,
+                        PlaybackResult *played)
 {
+    if (active_profile_id <= 0) return VIDEO_LAUNCH_ERROR;
     https_api_close();
     if (power_state_begin_video() < 0) return VIDEO_LAUNCH_ERROR;
     hikari_log("Video: release=%d episode=%d source=%d player=%d heap=%u free=%u",
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
-    int result = playback_launch_native(settings.executable, url, video, active_profile_id, started);
-    hikari_log_sync();
+    int result = playback_launch_native(settings.executable, url, video, started, context, played);
+    power_state_end_video();
     return result;
 }
 
 static HistoryResult record_history(const char *token, int release, int source, int episode)
 {
+    if (active_profile_id <= 0) return HISTORY_AUTH_REQUIRED;
     char route[96];
     snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
-    cJSON *root = authenticated_request("Record history", route, token, NULL, 1, API_FORM);
-    int code;
+    int http_status, code = -1;
+    cJSON *root = authenticated_request_status("Record history", route, token, NULL, 1, API_FORM, &http_status);
     int parsed = api_code(root, &code);
     cJSON_Delete(root);
-    if (parsed) {
-        hikari_log("Record history: no API code, retry pending");
-        return HISTORY_RETRY;
-    }
-    hikari_log("Record history: API code %d", code);
-    if (code == 0) return HISTORY_RECORDED;
-    if (code == 1) return HISTORY_RETRY; /* Anixart UnexpectedError */
-    return HISTORY_REJECTED;
+    if (!parsed) hikari_log("Record history: API code %d", code);
+    else if (api_http_auth_denied(http_status)) hikari_log("Record history: HTTP auth denied (%d)", http_status);
+    else hikari_log("Record history: no API code, retry pending");
+    return history_result_from_response(http_status, code);
 }
 
 static int restore_wifi(void)
@@ -479,6 +580,8 @@ static int restore_wifi(void)
     if (selected_profile) wifi_profile = selected_profile;
     if (rc < 0) report("Wi-Fi restore: %s: 0x%08X", stage, (unsigned)rc);
     else report("Wi-Fi restored (GOT_IP), profile %d", wifi_profile);
+    if (selected_profile == 0 && (unsigned int)rc == PSP_NETPARAM_ERROR_BAD_NETCONF)
+        report("Create a profile in Network Settings / Infrastructure.");
     return rc;
 }
 
@@ -492,15 +595,19 @@ static int run_session(const char *executable, Catalog *catalog, char token[TOKE
 
     static const char *const ntp_hosts[] = { "0.pool.ntp.org", "1.pool.ntp.org" };
     const char *clock_source = NULL;
-    for (size_t i = 0; i < sizeof(ntp_hosts) / sizeof(ntp_hosts[0]); ++i) {
+    for (size_t i = 0; i < sizeof(ntp_hosts) / sizeof(ntp_hosts[0]) && !power_state_exit_requested(); ++i) {
         hikari_log("Trying NTP %s", ntp_hosts[i]);
-        rc = psp_net_sync_clock(ntp_hosts[i]);
+        do {
+            if (startup_network_ready()) return -1;
+            rc = psp_net_sync_clock(ntp_hosts[i]);
+        } while (power_state_network_changed() && !power_state_exit_requested());
         if (rc == 0) {
             clock_source = ntp_hosts[i];
             break;
         }
         report("NTP %s failed: 0x%08X", ntp_hosts[i], (unsigned int)rc);
     }
+    if (power_state_exit_requested()) return -1;
     if (clock_source == NULL) {
         if (psp_net_use_rtc() != 0) {
             report("RTC date invalid. Set date in PSP settings.");
@@ -530,8 +637,10 @@ int main(int argc, char *argv[])
     api_json_init();
     int log_status = hikari_log_open(executable);
     SceUID thread = sceKernelCreateThread("Hikari Exit", exit_thread, 0x11, 0x1000, 0, NULL);
-    if (thread >= 0)
-        sceKernelStartThread(thread, 0, NULL);
+    if (thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) {
+        if (thread >= 0) sceKernelDeleteThread(thread);
+        hikari_log("Power and system exit callback thread unavailable");
+    }
 
     report("Hikari " HIKARI_VERSION " - Login and catalog");
     if (log_status != 0)
@@ -542,47 +651,54 @@ int main(int argc, char *argv[])
     char token[TOKEN_CAPACITY] = {0};
     Profile profile = { .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
     int ui_status = -1;
-    startup_screen(&settings, "Подключаемся к Wi-Fi", "Connecting to Wi-Fi", 0);
-    const char *stage;
-    int selected_profile;
-    int rc = psp_net_start(HIKARI_WIFI_PROFILE, &selected_profile, &stage);
-    if (selected_profile != 0)
-        report("Selected Wi-Fi profile: %d", selected_profile);
-    if (rc < 0) {
-        report("%s: 0x%08X", stage, (unsigned int)rc);
-        if (selected_profile == 0 && (unsigned int)rc == PSP_NETPARAM_ERROR_BAD_NETCONF)
-            report("Create a profile in Network Settings / Infrastructure.");
-    } else {
-        wifi_active = 1;
-        wifi_profile = selected_profile;
-        report("Wi-Fi connected (GOT_IP)");
+    startup_screen(&settings, "Подключаемся к Wi-Fi", "Connecting to Wi-Fi", 0, NULL);
+    startup_owner = 1;
+    wifi_profile = HIKARI_WIFI_PROFILE;
+    if (!startup_network_ready()) {
         int session = run_session(executable, &catalog, token, &profile);
-        while (session == 0) {
-            const CatalogActions actions = { load_page, load_details, load_comments, change_bookmark, fetch_profile,
-                                             video_choices, video_url, launch_video, restore_wifi, record_history };
+        while (session == 0 && !power_state_exit_requested()) {
+            startup_owner = 0;
+            const CatalogActions actions = {
+                .discovery = load_discovery, .page = load_page, .details = load_details,
+                .comments = load_comments, .bookmark = change_bookmark,
+                .profile = fetch_profile, .bind_profile = bind_profile, .video_choices = video_choices,
+                .video_url = video_url, .video_launch = launch_video, .restore_wifi = restore_wifi,
+                .record_history = record_history
+            };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);
-            https_api_close();
             artwork_stop();
+            https_api_close();
             if (ui_status < 0) report("Could not initialize the UI font.");
-            if (ui_status != UI_LOGOUT) break;
+            if (ui_status != UI_LOGOUT || power_state_exit_requested()) break;
             catalog_disk_clear(executable);
             secret_clear(token, sizeof(token));
             secret_clear(&catalog, sizeof(catalog));
             active_profile_id = 0;
             profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
             ui_status = 0;
+            startup_owner = 1;
             session = load_catalog(executable, &catalog, token, &profile);
         }
-        https_api_close();
-        if (wifi_active) psp_net_stop();
     }
+    https_api_close();
+    if (wifi_active) psp_net_stop();
 
+    /* Only startup can leave a utility here without a catalog owner having
+       already spent the shutdown budget on it. Never start another GU screen. */
+    if (startup_owner && osk_display_owned()) {
+        uint64_t drain_start = sceKernelGetSystemTimeWide();
+        while (osk_display_owned() && (uint64_t)sceKernelGetSystemTimeWide() - drain_start < SHUTDOWN_BUDGET_US) {
+            power_state_poll_wake(1);
+            osk_shutdown_poll();
+            sceKernelDelayThread(16000);
+        }
+    }
     secret_clear(token, sizeof(token));
     hikari_log("Network session finished");
     if (log_status == 0) log_status = hikari_log_close();
-    if (ui_status != 0) {
-        startup_screen(&settings, "Не удалось открыть сеанс", "Could not open the session", 2);
+    if (ui_status != 0 && !power_state_exit_requested()) {
+        startup_screen(&settings, "Не удалось открыть сеанс", "Could not open the session", 2, NULL);
     }
     sceKernelExitGame();
     return 0;

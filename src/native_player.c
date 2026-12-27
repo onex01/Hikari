@@ -28,6 +28,8 @@ typedef struct {
     Decoder *codec;
     AvcFrame frame;
     PlaybackResult *result;
+    PlaybackStarted on_started;
+    void *started_context;
     unsigned char *video, *audio, *queue, *buffer;
     unsigned buffer_size;
     size_t queued;
@@ -325,6 +327,11 @@ static int show(Player *p, int count)
         p->display_us += now() - converted;
         p->result->position = p->position / 1000;
         ++p->result->frames;
+        if (p->result->frames == 1 && p->on_started) {
+            uint64_t checkpoint = now();
+            p->on_started(p->started_context);
+            p->clock += now() - checkpoint; /* Do not count local storage as a late frame. */
+        }
         if (p->result->frames == 1 || !(p->result->frames % 120)) {
             HeapStats heap = diagnostics_heap(0);
             hikari_log("Video frames=%u audio=%u time=%u ms elapsed=%u ms heap=%u peak=%u ring=%u",
@@ -405,15 +412,20 @@ static int run_hls(Player *p)
     int rc = -1;
     for (;;) {
         if (controls(p)) break;
-        unsigned read = atomic_load(&p->read), available = atomic_load(&p->written) - read;
+        unsigned read = atomic_load(&p->read), written = atomic_load(&p->written), available = written - read;
         if (!available) {
             int done = atomic_load(&p->done);
-            if (done) {
+            /* The producer may publish the last bytes between the first
+               written load and done. Drain them before finishing the TS. */
+            available = native_hls_tail(read, written, &p->written, done);
+            if (done && !available) {
                 if (done > 0 && !native_ts_finish(&p->ts)) rc = 0;
                 break;
             }
-            sceKernelDelayThread(2000);
-            continue;
+            if (!available) {
+                sceKernelDelayThread(2000);
+                continue;
+            }
         }
         unsigned index = read % p->buffer_size, n = p->buffer_size - index;
         if (n > available) n = available;
@@ -609,11 +621,15 @@ done:
     return rc;
 }
 
-int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result)
+int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result,
+                PlaybackStarted started, void *context)
 {
+    if (power_state_video_interrupted()) return 0;
     Player *p = calloc(1, sizeof(*p));
     if (!p) return -1;
     p->result = result;
+    p->on_started = started;
+    p->started_context = context;
     p->hub = hub;
     uint64_t began = now();
     hikari_log("Media display: framebuffer VRAM=%u bytes", 2u * 512 * 272 * 4);
@@ -691,25 +707,27 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     result->completed = !rc && !p->command && result->frames > 0;
     if (!result->frames && p->command != EXIT) rc = -1;
 done:
-    if (power_state_video_interrupted()) {
-        hikari_log("Playback stopped for suspend at %u s", result->position);
+    int interrupted = power_state_video_interrupted();
+    if (interrupted) {
         p->command = EXIT;
         result->completed = 0;
     } else if (hub && p->net && p->hub_path[0]) https_hub_release(p->net, hub->key, p->hub_path, p->hub_viewer);
     result->duration = atomic_load(&p->duration);
     if (p->command == EXIT) rc = 0;
     else if (p->needs_hub) rc = NATIVE_NEEDS_HUB;
-    hikari_log("Dropped video frames=%u", p->dropped);
-    uint64_t elapsed = now() - began;
-    hikari_log("Media transfer: %llu bytes / %llu ms, average %llu kbit/s",
-               (unsigned long long)p->bytes_received, (unsigned long long)(elapsed / 1000),
-               (unsigned long long)(elapsed ? p->bytes_received * 8000 / elapsed : 0));
-    hikari_log("Media time: decode=%u ms audio=%u ms color=%u ms display=%u ms",
-               (unsigned)(p->decode_us / 1000), (unsigned)(p->audio_us / 1000),
-               (unsigned)(p->convert_us / 1000), (unsigned)(p->display_us / 1000));
-    hikari_log("Playback rc=%d frames=%u audio=%u position=%u ring=%u/%u heap_peak=%u free=%u cpu=%d",
-                rc, result->frames, result->audio_frames, result->position, atomic_load(&p->peak), p->buffer_size,
-               (unsigned)diagnostics_heap(0).peak, (unsigned)sceKernelTotalFreeMemSize(), scePowerGetCpuClockFrequencyInt());
+    if (!interrupted) {
+        uint64_t elapsed = now() - began;
+        hikari_log("Dropped video frames=%u", p->dropped);
+        hikari_log("Media transfer: %llu bytes / %llu ms, average %llu kbit/s",
+                   (unsigned long long)p->bytes_received, (unsigned long long)(elapsed / 1000),
+                   (unsigned long long)(elapsed ? p->bytes_received * 8000 / elapsed : 0));
+        hikari_log("Media time: decode=%u ms audio=%u ms color=%u ms display=%u ms",
+                   (unsigned)(p->decode_us / 1000), (unsigned)(p->audio_us / 1000),
+                   (unsigned)(p->convert_us / 1000), (unsigned)(p->display_us / 1000));
+        hikari_log("Playback rc=%d frames=%u audio=%u position=%u ring=%u/%u heap_peak=%u free=%u cpu=%d",
+                   rc, result->frames, result->audio_frames, result->position, atomic_load(&p->peak), p->buffer_size,
+                   (unsigned)diagnostics_heap(0).peak, (unsigned)sceKernelTotalFreeMemSize(), scePowerGetCpuClockFrequencyInt());
+    }
     https_media_destroy(p->net);
     if (p->playlist.body) free(p->playlist.body - 8);
     free(p->frame.packet);

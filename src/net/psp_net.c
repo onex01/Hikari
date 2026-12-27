@@ -41,7 +41,10 @@ static int check_profile(int profile)
 
 int psp_net_start(int preferred_profile, int *selected_profile, const char **stage)
 {
+    unsigned int generation = power_state_network_generation();
     *selected_profile = 0;
+    *stage = "Wi-Fi cancelled";
+    if (power_state_exit_requested() || power_state_wake_pending()) return -EINTR;
     *stage = "Wi-Fi switch is off";
     int state = sceWlanGetSwitchState();
     hikari_log("WLAN switch: %d", state);
@@ -103,6 +106,8 @@ int psp_net_start(int preferred_profile, int *selected_profile, const char **sta
     *stage = "Wi-Fi waiting for GOT_IP";
     int previous_state = -1;
     do {
+        if (power_state_exit_requested() || power_state_wake_pending() ||
+            generation != power_state_network_generation()) { rc = -EINTR; break; }
         rc = sceNetApctlGetState(&state);
         if (rc < 0)
             break;
@@ -181,7 +186,7 @@ int psp_net_wait(int fd, short events, uint64_t deadline_us)
         uint64_t now = sceKernelGetSystemTimeWide();
         if (now >= deadline_us)
             return -ETIMEDOUT;
-        if (power_state_network_changed() || power_state_video_interrupted()) return -EINTR;
+        if (power_state_video_interrupted()) return -EINTR;
         uint64_t remaining_ms = (deadline_us - now + 999) / 1000;
         int rc = sceNetInetPoll(&poll_fd, 1, remaining_ms > 100 ? 100 : (int)remaining_ms);
         if (rc > 0) {

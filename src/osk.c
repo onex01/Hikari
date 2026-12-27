@@ -3,14 +3,23 @@
 #include "osk.h"
 #include "api.h"
 #include "log.h"
+#include "power_state.h"
 #include <pspdisplay.h>
 #include <pspgu.h>
 #include <psputility.h>
 #include <psputility_osk.h>
+#include <pspkernel.h>
 
 enum { BUFFER_WIDTH = 512, SCREEN_WIDTH = 480, SCREEN_HEIGHT = 272,
-       FRAME_BYTES = BUFFER_WIDTH * SCREEN_HEIGHT * 4 };
+       FRAME_BYTES = BUFFER_WIDTH * SCREEN_HEIGHT * 4, OSK_TRANSITION_BUDGET_US = 2000000 };
 static unsigned int __attribute__((aligned(16))) display_list[4096];
+/* Main-thread ownership. These buffers remain valid if ExitGame has to
+   reclaim a utility for which the firmware never reported NONE. */
+static unsigned short text[129], empty[1], desc[64];
+static SceUtilityOskData data;
+static SceUtilityOskParams params;
+static int display_owned, shutdown_started, utility_failed, last_status = -1;
+static uint64_t status_since;
 
 static void prepare_dialog_display(void)
 {
@@ -28,12 +37,59 @@ static void prepare_dialog_display(void)
     sceGuDisplay(GU_TRUE);
 }
 
+int osk_display_owned(void)
+{
+    return display_owned;
+}
+
+static int poll_dialog(void)
+{
+    int status = sceUtilityOskGetStatus();
+    if (status != last_status) {
+        hikari_log("OSK state: %d", status);
+        last_status = status;
+        status_since = sceKernelGetSystemTimeWide();
+    }
+    if (status == PSP_UTILITY_DIALOG_NONE) {
+        sceGuTerm();
+        display_owned = 0;
+        return 0;
+    }
+    if (status == PSP_UTILITY_DIALOG_VISIBLE && !utility_failed) {
+        sceGuStart(GU_DIRECT, display_list);
+        sceGuClearColor(0xff18100e);
+        sceGuClear(GU_COLOR_BUFFER_BIT);
+        sceGuFinish();
+        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+        int rc = sceUtilityOskUpdate(1);
+        sceDisplayWaitVblankStart();
+        sceGuSwapBuffers();
+        if (rc < 0) return rc;
+    } else if (status == PSP_UTILITY_DIALOG_QUIT && !shutdown_started) {
+        int rc = sceUtilityOskShutdownStart();
+        if (rc < 0) return rc;
+        hikari_log("OSK shutdown accepted");
+        shutdown_started = 1;
+    }
+    return status < 0 ? status : 1;
+}
+
+void osk_shutdown_poll(void)
+{
+    if (display_owned && power_state_exit_requested() && !power_state_wake_pending()) {
+        poll_dialog();
+        if (!display_owned) secret_clear(text, sizeof(text));
+    }
+}
+
 int osk_input(const char *title, char *output, size_t capacity)
 {
-    unsigned short text[129] = {0}, empty[1] = {0}, desc[64] = {0};
-    SceUtilityOskData data = {0};
-    SceUtilityOskParams params = {0};
     output[0] = 0;
+    if (power_state_exit_requested() || display_owned || power_state_wake_pending()) return -1;
+    secret_clear(text, sizeof(text));
+    secret_clear(desc, sizeof(desc));
+    data = (SceUtilityOskData){0};
+    params = (SceUtilityOskParams){0};
     const unsigned char *label = (const unsigned char *)title;
     for (size_t i = 0; i < 63 && *label; ++i) {
         unsigned int cp = utf8_next(&label);
@@ -69,41 +125,41 @@ int osk_input(const char *title, char *output, size_t capacity)
     int rc = sceUtilityOskInitStart(&params);
     hikari_log("OSK init: 0x%08X", (unsigned int)rc);
     hikari_log_sync();
-    int previous = -1;
-    int shutdown = 0;
-    int update_error = 0;
-    while (rc >= 0) {
-        sceGuStart(GU_DIRECT, display_list);
-        sceGuClearColor(0xff18100e);
-        sceGuClear(GU_COLOR_BUFFER_BIT);
-        sceGuFinish();
-        sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-
-        int status = sceUtilityOskGetStatus();
-        if (status != previous) {
-            hikari_log("OSK state: %d", status);
-            hikari_log_sync();
-            previous = status;
-        }
-        if (status == PSP_UTILITY_DIALOG_NONE) break;
-        if (status < 0) { rc = status; break; }
-        if (status == PSP_UTILITY_DIALOG_VISIBLE) {
-            int result = sceUtilityOskUpdate(1);
-            if (result < 0 && !update_error) {
-                update_error = result;
-                hikari_log("OSK update: 0x%08X", (unsigned int)result);
-                hikari_log_sync();
-            }
-        } else if (status == PSP_UTILITY_DIALOG_QUIT && !shutdown) {
-            rc = sceUtilityOskShutdownStart();
-            hikari_log("OSK shutdown: 0x%08X", (unsigned int)rc);
-            shutdown = rc >= 0;
-        }
-        sceDisplayWaitVblankStart();
-        sceGuSwapBuffers();
+    if (rc < 0) {
+        sceGuTerm();
+        goto done;
     }
-    sceGuTerm();
-    if (rc < 0) goto done;
+    display_owned = 1;
+    shutdown_started = 0;
+    utility_failed = 0;
+    last_status = -1;
+    status_since = sceKernelGetSystemTimeWide();
+    int error_seen = 0, error_pending = 0;
+    uint64_t error_since = 0;
+    while (display_owned) {
+        if (power_state_exit_requested()) return -1; /* Deferred owner continues polling. */
+        power_state_poll_wake(1);
+        if (!power_state_wake_pending()) {
+            rc = poll_dialog();
+            uint64_t now = sceKernelGetSystemTimeWide();
+            if (rc < 0) {
+                if (!error_pending) {
+                    error_since = now;
+                    error_pending = error_seen = 1;
+                    hikari_log("OSK poll failed: 0x%08X", (unsigned int)rc);
+                }
+            } else error_pending = 0;
+            if (display_owned && ((error_pending && now - error_since >= OSK_TRANSITION_BUDGET_US) ||
+                (last_status != PSP_UTILITY_DIALOG_VISIBLE && now - status_since >= OSK_TRANSITION_BUDGET_US))) {
+                hikari_log("OSK utility failed to complete; requesting deferred exit (status=%d)", last_status);
+                utility_failed = 1;
+                power_state_request_exit();
+                return -1;
+            }
+        }
+        if (display_owned) sceKernelDelayThread(16000);
+    }
+    if (error_seen || power_state_exit_requested()) { rc = -1; goto done; }
     rc = data.result == PSP_UTILITY_OSK_RESULT_CANCELLED ? 1 : -1;
     if (data.result != PSP_UTILITY_OSK_RESULT_CHANGED) goto done;
     size_t pos = 0;

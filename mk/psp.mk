@@ -2,7 +2,7 @@ TARGET := hikari_net_test
 SOURCE_ROOT := ../../src
 CERTIFICATE := ../../assets/certs/isrg-root-x1.pem
 OBJS := net_test.o log.o psp_net.o ark_rng_stub.o https.o api_ca.o http_response.o api.o osk.o catalog_ui.o ui_font.o ui_font_data.o artwork.o settings.o diagnostics.o playback.o playback_url.o native_hls.o native_ts.o native_imports.o native_codec.o native_avc.o native_player.o native_software.o
-OBJS += home_hubs.o power_state.o catalog_disk.o history_queue.o
+OBJS += home_hubs.o power_state.o catalog_disk.o history_queue.o storage_sync.o catalog_shutdown.o
 
 vpath %.c $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 vpath %.S $(SOURCE_ROOT) $(SOURCE_ROOT)/net
@@ -12,7 +12,7 @@ INCDIR := $(FFMPEG) $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 BUILD_PRX := 1
 PSP_LARGE_MEMORY := 0
 HIKARI_VERSION := $(strip $(file < ../../VERSION))
-CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_WIFI_PROFILE=$(WIFI_PROFILE) -DHIKARI_VERSION='"$(HIKARI_VERSION)"'
+CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_VERSION='"$(HIKARI_VERSION)"'
 MEDIA_CERTS := ../../assets/certs/gts-root-r4.pem ../../assets/certs/globalsign-root-ca.pem
 ASFLAGS := -DHIKARI_GTS_CA_PEM='"$(word 1,$(MEDIA_CERTS))"' -DHIKARI_GLOBALSIGN_CA_PEM='"$(word 2,$(MEDIA_CERTS))"'  -DHIKARI_API_CA_PEM='"$(CERTIFICATE)"'
 # mbedTLS 2.28 calls time() to check X.509 validity. Supply Hikari's UTC clock.
@@ -23,7 +23,7 @@ LIBS := $(FFMPEG)/libavformat/libavformat.a $(FFMPEG)/libavcodec/libavcodec.a $(
 EXTRA_TARGETS := EBOOT.PBP
 PSP_EBOOT_TITLE := Hikari $(HIKARI_VERSION)
 PSP_EBOOT_ICON := ../../assets/branding/ICON0.PNG
-EXTRA_CLEAN := $(OBJS:.o=.d)
+EXTRA_CLEAN := $(OBJS:.o=.d) .wifi-profile
 
 ifneq ($(strip $(PSPDEV)),)
 export PATH := $(PSPDEV)/bin:$(PATH)
@@ -39,6 +39,13 @@ include $(PSPSDK)/lib/build.mak
 
 $(TARGET).elf: $(FFMPEG)/libavformat/libavformat.a $(FFMPEG)/libavcodec/libavcodec.a $(FFMPEG)/libavutil/libavutil.a
 $(OBJS) $(PSP_EBOOT_SFO): ../../mk/psp.mk ../../VERSION
+net_test.o: CFLAGS += -DHIKARI_WIFI_PROFILE=$(WIFI_PROFILE)
+net_test.o: .wifi-profile
+# A custom BUILD_DIR can be reused for a different profile, including back
+# and forth. Update the single stamp only when its content actually changes.
+.PHONY: force_wifi_profile
+.wifi-profile: force_wifi_profile
+	@printf '%s\n' '$(WIFI_PROFILE)' | cmp -s - $@ || printf '%s\n' '$(WIFI_PROFILE)' > $@
 api_ca.o: $(CERTIFICATE) $(MEDIA_CERTS)
 ui_font_data.o: ../../assets/fonts/DejaVuSans.ttf ../../assets/fonts/Symbola-ui.ttf ../../assets/fonts/Droid-ui.ttf
 $(PSP_EBOOT): $(PSP_EBOOT_ICON)

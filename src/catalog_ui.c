@@ -1,4 +1,5 @@
 #include "catalog_ui.h"
+#include "catalog_shutdown.h"
 #include "artwork.h"
 #include "diagnostics.h"
 #include "log.h"
@@ -45,7 +46,8 @@ typedef struct {
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
     int fullscreen, debug, video_status, confirm_logout, history_changed;
     int show_hubs, hub_selection, hub_notice, hub_mode;
-    int wifi_recovering;
+    int wifi_recovering, history_warning, history_auth_warning, progress_warning, progress_read_error;
+    int discovery_needs_reload;
     HubList hubs;
     Playback video;
     size_t screenshot, comment;
@@ -92,6 +94,32 @@ static void clear_catalog_cache(void)
     secret_clear(page_cache, sizeof(page_cache));
     secret_clear(detail_cache, sizeof(detail_cache));
     next_page_cache = next_detail_cache = 0;
+}
+
+static void reset_profile_view(View *view)
+{
+    clear_catalog_cache();
+    secret_clear(&library, sizeof(library));
+    secret_clear(&search_results, sizeof(search_results));
+    secret_clear(&more_results, sizeof(more_results));
+    view->library = view->search = view->more = (Page){0};
+    view->details = view->fullscreen = view->history_changed = view->selected = 0;
+    view->progress_read_error = 0;
+    secret_clear(&view->video, sizeof(view->video));
+    secret_clear(&view->release, sizeof(view->release));
+    secret_clear(view->comments, sizeof(view->comments));
+}
+
+static void reject_profile(View *view, Catalog *catalog, Profile *profile, const CatalogActions *actions)
+{
+    actions->bind_profile(0);
+    *profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+    /* Discovery can also contain account-specific recommendations. */
+    secret_clear(catalog, sizeof(*catalog));
+    catalog->unavailable = 1;
+    view->discovery_needs_reload = 1;
+    reset_profile_view(view);
+    view->notice = -1;
 }
 
 static void apply_page(View *view, Page *page, Profile *profile, Catalog *remote,
@@ -209,8 +237,10 @@ static void present(View *view)
     sceDisplayWaitVblankStart();
 }
 
-int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt)
+int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt,
+                   int (*service_network)(void))
 {
+    if (power_state_exit_requested() || osk_display_owned()) return -1;
     if (ui_font_init() != 0) return -1;
     static View view;
     init_display(&view);
@@ -239,20 +269,22 @@ int startup_screen(const Settings *settings, const char *ru, const char *en, int
     int result = 0;
     if (prompt) {
         unsigned int previous = 0xffffffffu;
-        for (;;) {
+        while (!power_state_exit_requested()) {
+            if (service_network && service_network()) { result = -1; break; }
             SceCtrlData pad;
             if (sceCtrlReadBufferPositive(&pad, 1) <= 0) continue;
             unsigned int pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
             if (pressed & PSP_CTRL_START) { result = -1; break; }
             if (prompt == 1 && (pressed & PSP_CTRL_CROSS)) {
-                do { sceCtrlReadBufferPositive(&pad, 1); } while (pad.Buttons & PSP_CTRL_CROSS);
+                do { sceCtrlReadBufferPositive(&pad, 1); }
+                while ((pad.Buttons & PSP_CTRL_CROSS) && !power_state_exit_requested());
                 break;
             }
         }
     }
     sceGuTerm();
-    return result;
+    return power_state_exit_requested() ? -1 : result;
 }
 
 static size_t visible_releases(const Catalog *catalog, unsigned int mask, const Release **items)
@@ -299,12 +331,26 @@ static void render_debug(View *view)
     if (view->notice) ui_font_text(24, 213, 432, 0, accent, TR("Снимок записан в hikari.log", "Snapshot written to hikari.log"));
 }
 
-static void render_video(View *view)
+static void render_video(View *view, const Profile *profile)
 {
     Playback *video = &view->video;
     static const char *const ru[] = { "Озвучка", "Источник", "Серия", "Плеер" };
     static const char *const en[] = { "Dub", "Source", "Episode", "Player" };
     ui_font_text(25, 97, 430, 0, accent, TR(ru[video->level], en[video->level]));
+    if (profile->id <= 0) {
+        ui_font_wrap(25, 125, 425, 3, white,
+            TR("Для просмотра подтвердите свой ID: Профиль → SELECT.",
+               "To watch, verify your ID: Profile → SELECT."));
+        return;
+    }
+    if (view->wifi_recovering) {
+        ui_font_text(25, 125, 420, 0, white, TR("Подождите восстановления Wi-Fi…", "Waiting for Wi-Fi…"));
+        return;
+    }
+    if (view->progress_read_error) {
+        ui_font_text(25, 125, 420, 0, accent, TR("Позиция недоступна. X: повторить", "Progress unavailable. X: retry"));
+        return;
+    }
     if (video->level == VIDEO_PLAYER) {
         ui_font_text(25, 121, 420, 0, accent,
                      TR("Нативный плеер Hikari", "Hikari native player"));
@@ -315,7 +361,6 @@ static void render_video(View *view)
         case VIDEO_SOURCE_ERROR: message = TR("У источника нет доступной ссылки для этого плеера", "No usable link for this player"); break;
         case VIDEO_PLAYER_MISSING: message = TR("Нативный видеоплеер недоступен",
                                                  "Native video player unavailable"); break;
-        case VIDEO_CONFIG_ERROR: message = TR("Не удалось сохранить позицию серии", "Could not save episode progress"); break;
         case VIDEO_LAUNCH_ERROR: message = TR("Не удалось воспроизвести поток", "Could not play the stream"); break;
         case VIDEO_HUB_REQUIRED: message = TR("Поток слишком тяжёл для PSP. Нужен домашний хаб или другой источник.",
                                               "Stream is too demanding for PSP. Use the home hub or choose another source."); break;
@@ -353,7 +398,7 @@ static void render_video(View *view)
     }
 }
 
-static void render_details(View *view, const Release *summary)
+static void render_details(View *view, const Release *summary, const Profile *profile)
 {
     const ReleaseDetails *detail = &view->release;
     const Release *release = detail->release.id && (detail->release.title[0] || detail->release.title_ru[0]) ?
@@ -404,7 +449,7 @@ static void render_details(View *view, const Release *summary)
             ui_font_text(25, 104, 72, 0, white, label);
         }
     } else if (view->detail_tab == VIDEO) {
-        render_video(view);
+        render_video(view, profile);
     } else {
         for (int i = 0; i <= 5; ++i) {
             snprintf(label, sizeof(label), "%s %s", view->bookmark == i ? ">" : " ",
@@ -472,7 +517,7 @@ static void render(View *view, const Profile *profile, const char *version, cons
         present(view);
         return;
     } else if (view->details) {
-        render_details(view, items[selected]);
+        render_details(view, items[selected], profile);
         footer = TR("L/R: раздел  Вверх/вниз: листать  O: назад", "L/R: section  Up/down: browse  O: back");
         if (view->detail_tab == BOOKMARK) footer = TR("L/R: раздел  Вверх/вниз: список  X: сохранить", "L/R: section  Up/down: list  X: save");
         if (view->detail_tab == INFO) footer = TR("L/R: раздел  X: смотреть  △: в список  O: назад", "L/R: section  X: watch  △: add to list  O: back");
@@ -480,6 +525,8 @@ static void render(View *view, const Profile *profile, const char *version, cons
         if (view->detail_tab == VIDEO) footer = TR("L/R: раздел  Вверх/вниз: выбор  X: далее  O: назад", "L/R: section  Up/down: select  X: next  O: back");
         if (view->detail_tab == VIDEO && view->video.level == VIDEO_EPISODE)
             footer = TR("□: просмотрено / нет  X: плеер  O: назад", "□: toggle watched  X: player  O: back");
+        if (view->detail_tab == VIDEO && view->progress_read_error)
+            footer = TR("X: повторить чтение  O: назад", "X: retry reading  O: back");
         if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
             TR("□/△: страницы комментариев", "□/△: comment pages"));
     } else if (view->show_hubs) {
@@ -539,6 +586,10 @@ static void render(View *view, const Profile *profile, const char *version, cons
         if (view->notice < 0) ui_font_text(174, 214, 280, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
         else ui_font_text(174, 214, 280, 0, muted, TR("SELECT: ввести ID профиля", "SELECT: enter profile ID"));
         footer = TR("L/R: раздел  X: мои списки  △: обновить статистику", "L/R: tab  X: my lists  △: refresh stats");
+    } else if (view->tab == LIBRARY && profile->id <= 0) {
+        ui_font_wrap(26, 111, 421, 3, white,
+            TR("Для доступа к спискам подтвердите ID: Профиль → SELECT.",
+               "To open your lists, verify your ID: Profile → SELECT."));
     } else if (page && page->status != LOADED) {
         const char *message = page->status == LOADING ? TR("Загрузка…", "Loading…") : page->status == FAILED ?
             TR("Не удалось загрузить данные", "Could not load data") : TR("Нажмите X, чтобы найти тайтл", "Press X to search");
@@ -568,7 +619,14 @@ static void render(View *view, const Profile *profile, const char *version, cons
     if (!view->details && view->tab == LIBRARY) footer = TR("L/R: раздел  Влево/вправо: список  X: открыть", "L/R: tab  Left/right: list  X: open");
     if (!view->details && view->tab == FIND) footer = TR("L/R: раздел  SELECT: новый запрос  X: открыть", "L/R: tab  SELECT: new search  X: open");
     ui_font_text(14, 246, 452, 0, view->log_status < 0 ? accent : muted, footer);
-    if (view->log_status < 0) {
+    if (view->progress_warning) {
+        ui_font_text(14, 258, 432, 0, accent,
+            TR("Позиция не сохранена. Повторяем запись…", "Progress not saved. Retrying…"));
+    } else if (view->history_auth_warning || view->history_warning) {
+        ui_font_text(14, 258, 432, 0, accent, view->history_auth_warning ?
+            TR("История ждёт проверки профиля или входа", "History pending: verify profile or sign in") :
+            TR("Хранилище истории недоступно. Повторяем…", "History storage unavailable. Retrying…"));
+    } else if (view->log_status < 0) {
         snprintf(label, sizeof(label), "Log I/O: 0x%08X", (unsigned int)view->log_status);
         ui_font_text(14, 258, 432, 0, accent, label);
     } else if (!view->details && ((page && page->status == LOADED) || view->tab == DISCOVER)) {
@@ -580,7 +638,7 @@ static void render(View *view, const Profile *profile, const char *version, cons
 static int fetch_cancelled(void *context)
 {
     CatalogFetch *job = context;
-    return atomic_load(&job->cancelled);
+    return power_state_exit_requested() || atomic_load(&job->cancelled);
 }
 
 static int fetch_catalog(SceSize args, void *argp)
@@ -599,12 +657,16 @@ static int fetch_catalog(SceSize args, void *argp)
         fetch.status = fetch.actions->details(fetch.token, fetch.release, &fetch.data.details);
     } else {
         Profile *profile = &fetch.profile;
-        if (profile->id > 0 && !fetch_cancelled(&fetch)) fetch.actions->profile(fetch.token, profile->id, profile);
-        for (int i = 0; i <= FAVORITES && !fetch_cancelled(&fetch); ++i) {
+        fetch.status = PROFILE_UNAVAILABLE;
+        if (profile->id > 0 && !fetch_cancelled(&fetch))
+            fetch.status = fetch.actions->profile(fetch.token, profile->id, profile);
+        for (int i = 0; i <= FAVORITES && fetch.status == PROFILE_CONFIRMED && !fetch_cancelled(&fetch); ++i) {
             int *count = i == FAVORITES ? &profile->favorites : &profile->counts[i];
             if (*count >= 0) continue;
             int next, total;
-            if (fetch.actions->page(fetch.token, (enum LibraryList)i, 0, NULL, &fetch.data.page, &next, &total) == 0) {
+            int rc = fetch.actions->page(fetch.token, (enum LibraryList)i, 0, NULL, &fetch.data.page, &next, &total);
+            if (rc == CATALOG_AUTH_REQUIRED) fetch.status = PROFILE_AUTH_REQUIRED;
+            else if (rc == 0) {
                 if (total >= 0) *count = total;
                 else if (!next) *count = (int)fetch.data.page.count;
             }
@@ -627,17 +689,53 @@ static void finish_fetch(void)
     secret_clear(fetch.query, sizeof(fetch.query));
 }
 
-static void finish_history_fetch(View *view, HistoryQueue *history)
+static int persist_history(HistoryStore *history, View *view)
+{
+    const char *executable = view->settings->executable;
+    int rc = history->dirty ? history_store_persist(history, executable) : history_store_reload(history, executable);
+    if (rc) {
+        if (!view->history_warning) hikari_log("Record history: local outbox unavailable, keeping RAM state");
+        view->history_warning = 1;
+    } else view->history_warning = 0;
+    return rc;
+}
+
+typedef struct {
+    HistoryStore *store;
+    View *view;
+    const Playback *video;
+} HistoryStart;
+
+static void record_playback_start(void *context)
+{
+    HistoryStart *start = context;
+    if (start->store->profile <= 0) return;
+    const Playback *video = start->video;
+    int dropped = history_queue_push(&start->store->queue, video->release, video->source, video->episode);
+    start->store->dirty = 1;
+    if (!power_state_video_interrupted()) {
+        persist_history(start->store, start->view);
+        if (dropped) hikari_log("Record history: queue full, dropped release %d", dropped);
+    }
+}
+
+static void finish_history_fetch(View *view, HistoryStore *history, uint64_t *retry_at)
 {
     /* A response already received before cancellation still confirms the write. */
     finish_fetch();
-    history_queue_finish(history, fetch.number, fetch.status, sceKernelGetSystemTimeWide());
+    history_queue_finish(&history->queue, fetch.number, fetch.status, sceKernelGetSystemTimeWide());
+    if (fetch.status == HISTORY_AUTH_REQUIRED) {
+        view->history_auth_warning = 1;
+        hikari_log("Record history: outbox retained, sign-in required to retry");
+    }
     if (fetch.status != HISTORY_RECORDED) return;
+    history->dirty = 1;
+    *retry_at = 0;
     for (unsigned int i = 0; i < PAGE_CACHE_LIMIT; ++i)
         if (page_cache[i].list == HISTORY) page_cache[i].expires = 0;
     if (view->list == HISTORY) {
         if (view->tab == LIBRARY && view->details) view->history_changed = 1;
-        else view->library = (Page){0};
+        else if (view->library.status == LOADED) view->library = (Page){0};
     }
 }
 
@@ -670,6 +768,114 @@ static int start_fetch(int kind, const View *view, const Profile *profile, enum 
     return -1;
 }
 
+static int cancel_fetch(View *view, HistoryStore *history, uint64_t *retry_at)
+{
+    if (fetch.thread < 0) return 0;
+    atomic_store(&fetch.cancelled, 1);
+    if (fetch.kind == FETCH_HISTORY) finish_history_fetch(view, history, retry_at);
+    else finish_fetch();
+    if (fetch.kind == FETCH_HISTORY) return fetch.status == HISTORY_AUTH_REQUIRED;
+    if (fetch.kind == FETCH_COUNTS) return fetch.status == PROFILE_REJECTED || fetch.status == PROFILE_AUTH_REQUIRED;
+    return fetch.status == CATALOG_AUTH_REQUIRED;
+}
+
+
+static void reject_active_profile(View *view, Catalog *catalog, Profile *profile, const CatalogActions *actions,
+                                  HistoryStore *history)
+{
+    if (history->profile == profile->id && history->queue.count) history->queue.auth_blocked = 1;
+    view->history_auth_warning = history->queue.auth_blocked;
+    reject_profile(view, catalog, profile, actions);
+}
+
+static int history_can_leave(View *view, HistoryStore *history, uint64_t *retry_at,
+                             Catalog *catalog, Profile *profile, const CatalogActions *actions)
+{
+    if (cancel_fetch(view, history, retry_at)) reject_active_profile(view, catalog, profile, actions, history);
+    /* A clean, previously unreadable store does not contain any RAM-only data. */
+    if (!history->dirty || (!power_state_wake_pending() && !persist_history(history, view))) return 1;
+    *retry_at = sceKernelGetSystemTimeWide() + 5000000;
+    return 0;
+}
+
+static int history_rebind_due(const HistoryStore *history, const Profile *profile)
+{
+    /* A rejected profile cannot send anything. Keep the blocked queue tied
+       to its old owner until a confirmed ID can reauthorize or replace it. */
+    return history->profile != profile->id && (profile->id > 0 || !history->queue.auth_blocked);
+}
+
+static int show_exit_warning(View *view, int *display_initialized, unsigned int pending, int final)
+{
+    if (osk_display_owned() || power_state_wake_pending()) return 0;
+    if (!*display_initialized) {
+        init_display(view);
+        *display_initialized = 1;
+    }
+    sceGuStart(GU_DIRECT, display_list);
+    sceGuClearColor(background);
+    sceGuClear(GU_COLOR_BUFFER_BIT);
+    rectangle(26, 68, 428, 136, panel);
+    sceGuFinish();
+    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    ui_font_target(view->offset);
+    const char *data = pending == SHUTDOWN_OUTBOX ? TR("История не сохранена.", "History not saved.") :
+        pending == SHUTDOWN_CHECKPOINT ? TR("Позиция не сохранена.", "Progress not saved.") :
+        TR("История и позиция не сохранены.", "History and progress not saved.");
+    ui_font_text(48, 104, 380, 1, accent, data);
+    ui_font_wrap(48, 145, 380, 3, white, final ?
+        TR("Закрываем Hikari. Последние несохранённые изменения могут пропасть.",
+           "Closing Hikari. Recent unsaved changes may be lost.") :
+        TR("Повторяем запись перед выходом. Если накопитель недоступен, изменения могут пропасть.",
+           "Retrying before exit. If storage stays unavailable, changes may be lost."));
+    present(view);
+    return 1;
+}
+
+/* The callback only requests exit. The owner joins workers, then gives both
+   RAM records a bounded chance to reach storage, even if one keeps failing. */
+static void finish_catalog_shutdown(View *view, HistoryStore *history, PlaybackCheckpoint *checkpoint,
+                                    int *display_initialized, int reset_display, unsigned int display_generation)
+{
+    CatalogShutdown save = { .start = sceKernelGetSystemTimeWide() };
+    int had_pending = history->dirty || checkpoint->played.frames;
+    unsigned int notice = 0, notice_generation = 0;
+    for (;;) {
+        power_state_poll_wake(1);
+        osk_shutdown_poll();
+        uint64_t now = sceKernelGetSystemTimeWide();
+        unsigned int generation = power_state_network_generation();
+        if (display_generation != generation) reset_display = 1;
+        if (reset_display && *display_initialized && !osk_display_owned() && !power_state_wake_pending()) {
+            sceGuTerm();
+            *display_initialized = 0;
+        }
+        if (!power_state_wake_pending()) {
+            reset_display = 0;
+            display_generation = generation;
+        }
+        int rc = catalog_shutdown_step(&save, history, checkpoint, view->settings->executable,
+                                       now, power_state_wake_pending());
+        if (rc == SHUTDOWN_UNSAVED) {
+            hikari_log("Shutdown: save budget exhausted (history=%d, progress=%d); exiting with possible data loss",
+                       !!(save.pending & SHUTDOWN_OUTBOX), !!(save.pending & SHUTDOWN_CHECKPOINT));
+            if (show_exit_warning(view, display_initialized, save.pending, 1)) sceKernelDelayThread(2500000);
+            break;
+        }
+        if (rc == SHUTDOWN_DONE && (!osk_display_owned() || now - save.start >= SHUTDOWN_BUDGET_US)) {
+            if (had_pending) hikari_log("Shutdown: pending history/progress saved after %u attempt(s)", save.attempts);
+            break;
+        }
+        if (save.pending && (notice != save.pending || notice_generation != generation) &&
+            show_exit_warning(view, display_initialized, save.pending, 0)) {
+            notice = save.pending;
+            notice_generation = generation;
+        }
+        sceKernelDelayThread(16000);
+    }
+    if (osk_display_owned()) hikari_log("Shutdown: OSK still owns GU; leaving cleanup to ExitGame");
+}
+
 typedef struct {
     SceUID thread;
     atomic_int done;
@@ -685,7 +891,8 @@ static int restore_network(SceSize args, void *argp)
     hikari_log("Wi-Fi restore: stopping artwork, generation %u", job->generation);
     artwork_stop();
     /* Artwork cancellation can outlast another sleep cycle. */
-    if (power_state_wake_pending() || job->generation != power_state_network_generation())
+    if (power_state_exit_requested() || power_state_wake_pending() ||
+        job->generation != power_state_network_generation())
         job->status = -1;
     else job->status = job->actions->restore_wifi();
     atomic_store(&job->done, 1);
@@ -707,7 +914,36 @@ static int start_network_restore(WifiRecovery *job, unsigned int generation)
     return rc;
 }
 
-int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version, int log_status,
+static void service_wifi_restore(WifiRecovery *wifi, uint64_t *retry_at, int *artwork_paused)
+{
+    unsigned int generation = power_state_network_generation();
+    if (!power_state_wifi_due(fetch.thread >= 0, wifi->thread >= 0, *retry_at, sceKernelGetSystemTimeWide())) return;
+    int rc = start_network_restore(wifi, generation);
+    if (rc < 0) {
+        hikari_log("Wi-Fi restore: could not start worker (0x%08X)", (unsigned int)rc);
+        *retry_at = sceKernelGetSystemTimeWide() + 5000000;
+    } else {
+        *artwork_paused = 1;
+        *retry_at = 0;
+    }
+}
+
+static void reload_video_choices(View *view, enum VideoLevel level)
+{
+    playback_reset_choices(&view->video, level);
+    view->video_status = LOADING;
+    view->notice = 0;
+    view->progress_read_error = 0;
+}
+
+static int foreground_details_request(const View *view, const Profile *profile)
+{
+    return view->details && ((view->detail_tab == VIDEO && profile->id > 0 &&
+           view->video.level != VIDEO_PLAYER && view->video_status == LOADING) ||
+           (view->detail_tab == COMMENTS && view->comment_count == -2));
+}
+
+int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int log_status,
                    const char *token, Settings *settings, const CatalogActions *actions)
 {
     if (ui_font_init() != 0) return -1;
@@ -723,24 +959,35 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
     unsigned int observed_generation = power_state_network_generation();
     int artwork_paused = 0;
     int stats_requested = 0, settings_from = DISCOVER, result = 0;
-    HistoryQueue history = {0};
-    init_display(&view);
-    for (;;) {
+    HistoryStore history;
+    uint64_t history_retry_at = 0;
+    if (history_store_load(&history, settings->executable, profile->id)) {
+        view.history_warning = 1;
+        hikari_log("Record history: could not read local outbox");
+    }
+    int display_initialized = 0, reset_display = 1;
+    PlaybackCheckpoint checkpoint = {0};
+    uint64_t progress_retry_at = 0;
+    while (!power_state_exit_requested()) {
         power_state_poll_wake(wifi.thread < 0);
         if (wifi.thread >= 0 && atomic_load(&wifi.done)) {
             sceKernelWaitThreadEnd(wifi.thread, NULL);
             sceKernelDeleteThread(wifi.thread);
             wifi.thread = -1;
             retry_wifi_at = 0;
-            if (wifi.status >= 0) {
+            if (wifi.status >= 0 && !power_state_wake_pending() && wifi.generation == power_state_network_generation()) {
                 power_state_acknowledge_network(wifi.generation);
                 hikari_log("Wi-Fi restore: connected for generation %u", wifi.generation);
-            } else if (!power_state_wake_pending() && wifi.generation == power_state_network_generation()) {
+            } else if (wifi.status < 0 && !power_state_wake_pending() && wifi.generation == power_state_network_generation()) {
                 retry_wifi_at = sceKernelGetSystemTimeWide() + 5000000;
             }
         }
         unsigned int generation = power_state_network_generation();
-        if (observed_generation != generation) retry_wifi_at = 0;
+        if (observed_generation != generation) {
+            retry_wifi_at = 0;
+            reset_display = 1;
+            if (view.details) reload_video_choices(&view, VIDEO_DUB);
+        }
         observed_generation = generation;
         int waiting_for_wake = power_state_wake_pending();
         int network_changed = power_state_network_changed();
@@ -748,17 +995,44 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             if (fetch.thread >= 0 && !atomic_exchange(&fetch.cancelled, 1))
                 hikari_log("Wi-Fi restore: requested catalog worker cancellation");
             stats_requested = 0;
-            if (!waiting_for_wake && fetch.thread < 0 && wifi.thread < 0 &&
-                (uint64_t)sceKernelGetSystemTimeWide() >= retry_wifi_at) {
-                int rc = start_network_restore(&wifi, generation);
-                if (rc < 0) {
-                    hikari_log("Wi-Fi restore: could not start worker (0x%08X)", (unsigned int)rc);
-                    retry_wifi_at = sceKernelGetSystemTimeWide() + 5000000;
-                } else {
-                    artwork_paused = 1;
-                    retry_wifi_at = 0;
-                }
+        }
+        service_wifi_restore(&wifi, &retry_wifi_at, &artwork_paused);
+        if (waiting_for_wake) {
+            /* No GU/VBlank or storage while firmware is suspending/resuming. */
+            reset_display = 1;
+            sceKernelDelayThread(16000);
+            continue;
+        }
+        if (checkpoint.played.frames && (uint64_t)sceKernelGetSystemTimeWide() >= progress_retry_at) {
+            unsigned int position = checkpoint.played.position;
+            if (playback_flush_checkpoint(settings->executable, &checkpoint)) {
+                if (!view.progress_warning) hikari_log("Playback: final position write failed, retrying");
+                view.progress_warning = 1;
+                progress_retry_at = sceKernelGetSystemTimeWide() + 2000000;
+            } else {
+                view.progress_warning = 0;
+                if (network_changed || progress_retry_at) hikari_log("Playback: saved pending position at %u s", position);
+                if (view.details && view.video.level >= VIDEO_EPISODE)
+                    view.progress_read_error = playback_progress(settings->executable, &view.video, profile->id) != 0;
+                progress_retry_at = 0;
             }
+        }
+        if (power_state_exit_requested() || power_state_wake_pending() || generation != power_state_network_generation()) continue;
+        if (reset_display) {
+            if (osk_display_owned()) {
+                /* All normal OSK returns have reported NONE; a HOME handoff
+                   is handled by the shutdown owner, not by the catalog. */
+                sceKernelDelayThread(16000);
+                continue;
+            }
+            if (display_initialized) {
+                hikari_log("Catalog: rebuilding display");
+                sceGuTerm();
+            }
+            init_display(&view);
+            display_initialized = 1;
+            previous = 0xffffffffu;
+            reset_display = 0;
         }
         int network_ready = !network_changed && wifi.thread < 0 && !retry_wifi_at;
         if (artwork_paused && network_ready) {
@@ -766,8 +1040,21 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             artwork_paused = 0;
         }
         view.wifi_recovering = !network_ready;
-        if (fetch.thread >= 0 && fetch.kind == FETCH_HISTORY && atomic_load(&fetch.done))
-            finish_history_fetch(&view, &history);
+        if (fetch.thread >= 0 && fetch.kind == FETCH_HISTORY && atomic_load(&fetch.done)) {
+            finish_history_fetch(&view, &history, &history_retry_at);
+            if (fetch.status == HISTORY_AUTH_REQUIRED) {
+                reject_active_profile(&view, catalog, profile, actions, &history);
+                continue;
+            }
+        }
+        if (!power_state_exit_requested() && fetch.thread < 0 &&
+            (history_rebind_due(&history, profile) || (history.profile > 0 && (history.dirty || !history.loaded))) &&
+            (uint64_t)sceKernelGetSystemTimeWide() >= history_retry_at) {
+            if (history_rebind_due(&history, profile))
+                view.history_warning = history_store_rebind(&history, settings->executable, profile->id) != 0;
+            else persist_history(&history, &view);
+            history_retry_at = sceKernelGetSystemTimeWide() + 5000000;
+        }
         Page *page = view.tab == LIBRARY ? &view.library : view.tab == FIND ? &view.search :
                      view.tab == DISCOVER && view.more.status ? &view.more : NULL;
         Catalog *remote = view.tab == LIBRARY ? &library : view.tab == FIND ? &search_results : &more_results;
@@ -775,6 +1062,16 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         if (view.tab == LIBRARY && page->status == IDLE) page->status = LOADING;
         enum LibraryList list = view.tab == FIND ? SEARCH : view.tab == LIBRARY ? (enum LibraryList)view.list :
             view.shelf == 1 ? MORE_RECOMMENDED : view.shelf == 2 ? MORE_WATCHING : MORE_RELEASES;
+        int page_pending = page && page->status == LOADING && (list > HISTORY || profile->id > 0);
+        int details_pending = view.details && view.detail_status == LOADING;
+        int counts_pending = view.tab == ACCOUNT && profile->id > 0 && !stats_requested &&
+            (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0);
+        if (network_ready && fetch.thread >= 0 && fetch.kind == FETCH_HISTORY &&
+            (page_pending || details_pending || counts_pending || foreground_details_request(&view, profile) ||
+             (view.discovery_needs_reload && view.tab == DISCOVER)))
+            atomic_store(&fetch.cancelled, 1);
+        int profile_rejected = 0;
+        int foreground_finished = 0;
         if (fetch.thread >= 0 && fetch.kind != FETCH_HISTORY) {
             int current = fetch.tab == view.tab;
             if (fetch.kind == FETCH_PAGE)
@@ -784,8 +1081,12 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 current = current && view.details && fetch.release == view.video.release;
             if (!current) atomic_store(&fetch.cancelled, 1);
             if (atomic_load(&fetch.done)) {
-                if (!fetch_cancelled(&fetch)) {
-                    if (fetch.status == 0) remember_fetch();
+                if (fetch.kind == FETCH_COUNTS ? (fetch.status == PROFILE_REJECTED || fetch.status == PROFILE_AUTH_REQUIRED) :
+                    fetch.status == CATALOG_AUTH_REQUIRED) {
+                    /* Ownership evidence applies even if the user left the tab. */
+                    profile_rejected = 1;
+                } else if (!fetch_cancelled(&fetch) && power_state_network_current(generation)) {
+                    if (fetch.status == 0 && fetch.kind != FETCH_COUNTS && profile->id > 0) remember_fetch();
                     if (fetch.kind == FETCH_PAGE) {
                         if (fetch.status == 0)
                             apply_page(&view, page, profile, remote, &fetch.data.page, fetch.next, fetch.total);
@@ -793,31 +1094,56 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     } else if (fetch.kind == FETCH_DETAILS) {
                         if (fetch.status == 0) apply_details(&view, &fetch.data.details);
                         else view.detail_status = FAILED;
-                    } else *profile = fetch.profile;
+                    } else if (fetch.status == PROFILE_CONFIRMED) {
+                        *profile = fetch.profile;
+                        if (history.profile == profile->id) history_queue_reauthorize(&history.queue);
+                    }
                 } else if (fetch.kind == FETCH_COUNTS) stats_requested = 0;
                 finish_fetch();
+                foreground_finished = 1;
             }
         }
-        if (fetch.thread < 0 && network_ready && !power_state_network_changed() && !view.confirm_logout) {
-            uint64_t now = sceKernelGetSystemTimeWide();
-            int index = history_queue_ready(&history, now);
-            if (index >= 0) {
-                /* Playback cannot enqueue another episode while this API job owns the worker. */
-                fetch.history = history.entries[index];
-                if (start_fetch(FETCH_HISTORY, &view, profile, HISTORY, index, actions, token))
-                    history_queue_finish(&history, index, HISTORY_RETRY, now);
-            }
+        if (profile_rejected) {
+            reject_active_profile(&view, catalog, profile, actions, &history);
+            history_retry_at = 0; /* Detach only after saving the old outbox. */
+            continue;
         }
-        if (fetch.thread < 0) {
-            if (page && page->status == LOADING) {
-                if (!restore_cached_page(&view, page, profile, remote, list) && network_ready &&
-                    start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token)) page->status = FAILED;
-            } else if (view.details && view.detail_status == LOADING) {
-                if (!restore_cached_details(&view) && network_ready &&
+        /* A disk retry or unrelated ACK cannot remove an auth block. */
+        view.history_auth_warning = history.queue.auth_blocked;
+        /* Joining the last HTTPS owner can make recovery runnable even when
+           neither the wake flag nor the generation has just changed. */
+        if (generation != power_state_network_generation() || power_state_wake_pending() ||
+            power_state_exit_requested()) continue;
+        service_wifi_restore(&wifi, &retry_wifi_at, &artwork_paused);
+        network_changed = power_state_network_changed();
+        if (generation != power_state_network_generation() || power_state_wake_pending()) continue;
+        network_ready = !network_changed && wifi.thread < 0 && !retry_wifi_at;
+        view.wifi_recovering = !network_ready;
+        if (view.discovery_needs_reload && view.tab == DISCOVER && network_ready && fetch.thread < 0) {
+            if (!power_state_network_current(generation)) continue;
+            if (actions->discovery(token, catalog) == CATALOG_AUTH_REQUIRED) {
+                reject_active_profile(&view, catalog, profile, actions, &history);
+                continue;
+            }
+            view.discovery_needs_reload = !power_state_network_current(generation);
+            if (view.discovery_needs_reload) continue;
+        }
+        /* Re-evaluate after applying the fetch. Pre-join LOADING is not a
+           reason to launch another request once its result is applied. */
+        page_pending = page && page->status == LOADING && (list > HISTORY || profile->id > 0);
+        details_pending = view.details && view.detail_status == LOADING;
+        if (fetch.thread < 0 && !foreground_finished && !power_state_exit_requested()) {
+            if (page_pending) {
+                if (!(profile->id > 0 && restore_cached_page(&view, page, profile, remote, list)) && network_ready &&
+                    power_state_network_current(generation) && start_fetch(FETCH_PAGE, &view, profile, list, page->page, actions, token))
+                    page->status = FAILED;
+            } else if (details_pending) {
+                if (!(profile->id > 0 && restore_cached_details(&view)) && network_ready && power_state_network_current(generation) &&
                     start_fetch(FETCH_DETAILS, &view, profile, list, 0, actions, token)) view.detail_status = FAILED;
-            } else if (view.tab == ACCOUNT && !stats_requested && network_ready) {
+            } else if (view.tab == ACCOUNT && profile->id > 0 && !stats_requested && network_ready &&
+                       power_state_network_current(generation)) {
                 stats_requested = 1;
-                if (profile->counts[0] < 0 || profile->counts[1] < 0 || profile->favorites < 0)
+                if (counts_pending)
                     start_fetch(FETCH_COUNTS, &view, profile, list, 0, actions, token);
             }
         }
@@ -825,19 +1151,38 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
         size_t count = view.tab >= ACCOUNT || (page && page->status != LOADED) ? 0 :
             visible_releases(source, page ? 0 : sections[view.shelf], items);
         if (*selected >= count) *selected = 0;
-        if (network_ready && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
+        if (network_ready && profile->id > 0 && fetch.thread < 0 && view.details && view.detail_tab == VIDEO &&
             view.video.level != VIDEO_PLAYER && view.video_status == LOADING) {
+            if (!power_state_network_current(generation)) continue;
             artwork_request("", ART_THUMBNAIL);
+            if (!power_state_network_current(generation)) continue;
             render(&view, profile, version, items, count, *selected, page, source);
-            view.video.count = actions->video_choices(token, &view.video);
-            if (view.video.level == VIDEO_EPISODE) playback_progress(settings->executable, &view.video, profile->id);
+            int choices = actions->video_choices(token, &view.video);
+            if (choices == CATALOG_AUTH_REQUIRED) {
+                reject_active_profile(&view, catalog, profile, actions, &history);
+                continue;
+            }
+            if (!power_state_network_current(generation)) {
+                reload_video_choices(&view, VIDEO_DUB);
+                continue;
+            }
+            view.video.count = choices;
+            if (view.video.level == VIDEO_EPISODE)
+                view.progress_read_error = playback_progress(settings->executable, &view.video, profile->id) != 0;
             view.video.selected = 0;
             view.video_status = LOADED;
         }
         if (network_ready && fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
+            if (!power_state_network_current(generation)) continue;
             render(&view, profile, version, items, count, *selected, page, source);
-            view.comment_count = actions->comments(token, view.video.release, view.comment_page,
+            int comments = actions->comments(token, view.video.release, view.comment_page,
                 view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
+            if (comments == CATALOG_AUTH_REQUIRED) {
+                reject_active_profile(&view, catalog, profile, actions, &history);
+                continue;
+            }
+            if (!power_state_network_current(generation)) continue;
+            view.comment_count = comments;
         }
         const char *image = "";
         if (count) {
@@ -852,9 +1197,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             artwork_request(image, image_size);
             artwork_poll();
         }
+        if (power_state_exit_requested() || power_state_wake_pending() ||
+            generation != power_state_network_generation() || (network_ready && !power_state_network_current(generation))) continue;
         render(&view, profile, version, items, count, *selected, page, source);
         unsigned int pressed = 0, idle_frames = 0;
-        while (!pressed) {
+        while (!pressed && !power_state_exit_requested()) {
             power_state_poll_wake(wifi.thread < 0);
             if (generation != power_state_network_generation() ||
                 waiting_for_wake != power_state_wake_pending()) {
@@ -862,7 +1209,10 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 break;
             }
             if ((wifi.thread >= 0 && atomic_load(&wifi.done)) ||
-                (retry_wifi_at && !waiting_for_wake && (uint64_t)sceKernelGetSystemTimeWide() >= retry_wifi_at)) break;
+                power_state_wifi_due(fetch.thread >= 0, wifi.thread >= 0, retry_wifi_at,
+                                     sceKernelGetSystemTimeWide())) break;
+            if (checkpoint.played.frames && (uint64_t)sceKernelGetSystemTimeWide() >= progress_retry_at) break;
+            if (fetch.thread >= 0 && atomic_load(&fetch.done)) break;
             SceCtrlData pad;
             if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) {
                 sceKernelDelayThread(16000);
@@ -874,15 +1224,35 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
             pressed = pad.Buttons & ~previous;
             previous = pad.Buttons;
-            if (!pressed && fetch.thread >= 0 && atomic_load(&fetch.done)) break;
-            if (!pressed && fetch.thread < 0 && network_ready && !view.confirm_logout &&
-                history_queue_ready(&history, sceKernelGetSystemTimeWide()) >= 0) break;
+            /* A cancelled request can leave a different screen loading. Give
+               that screen the next iteration, never the stale completion's. */
+            if (!pressed && foreground_finished && network_ready &&
+                ((page_pending && page->status == LOADING) || (details_pending && view.detail_status == LOADING) ||
+                 (view.tab == ACCOUNT && profile->id > 0 && !stats_requested))) break;
+            if (!pressed && fetch.thread < 0) {
+                uint64_t now = sceKernelGetSystemTimeWide();
+                if ((history_rebind_due(&history, profile) || (history.profile > 0 && (history.dirty || !history.loaded))) &&
+                    now >= history_retry_at) break;
+                /* Poll input first, then yield the idle worker to the outbox. */
+                if (network_ready && !power_state_exit_requested() && !power_state_network_changed() &&
+                    !view.confirm_logout && profile->id > 0 && history.profile == profile->id && history.loaded) {
+                    int index = history_queue_dispatch(&history.queue, now, foreground_details_request(&view, profile));
+                    if (index >= 0) {
+                        fetch.history = history.queue.entries[index];
+                        if (start_fetch(FETCH_HISTORY, &view, profile, HISTORY, index, actions, token))
+                            history_queue_finish(&history.queue, index, HISTORY_RETRY, now);
+                    }
+                }
+            }
             if (!pressed && ((network_ready && artwork_poll()) || (view.debug && ++idle_frames >= 20))) {
+                if (power_state_exit_requested() || power_state_wake_pending() ||
+                    generation != power_state_network_generation()) break;
                 idle_frames = 0;
                 render(&view, profile, version, items, count, *selected, page, source);
             }
             if (!pressed) sceKernelDelayThread(16000);
         }
+        if (power_state_exit_requested()) break;
         if (!pressed) continue;
         if (view.show_hubs) {
             if (pressed & PSP_CTRL_CIRCLE) {
@@ -915,6 +1285,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 HubEntry item = {.mode = view.hub_mode};
                 char credential[65] = "";
                 sceGuTerm();
+                display_initialized = 0;
                 int rc = osk_input(item.mode == HUB_HOME ? ui_string(settings, "IPv4 домашнего хаба", "Home hub IPv4") :
                                    ui_string(settings, "Домен или IPv4 сервера HTTPS", "HTTPS server domain or IPv4"),
                                    item.host, sizeof(item.host));
@@ -924,7 +1295,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                     if (!rc && !((strlen(credential) == 8 && strspn(credential, "0123456789") == 8) ||
                                  strspn(credential, "0123456789abcdef") == 64)) rc = -1;
                 }
-                init_display(&view);
+                reset_display = 1;
                 previous = 0xffffffffu;
                 if (!rc) {
                     for (index = 0; index < count; ++index) {
@@ -955,15 +1326,21 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             continue;
         }
         if (view.confirm_logout) {
-            if (network_ready && (pressed & PSP_CTRL_CROSS)) {
-                if (fetch.thread >= 0 && fetch.kind == FETCH_HISTORY) atomic_store(&fetch.cancelled, 1);
+            if (pressed & PSP_CTRL_CIRCLE) view.confirm_logout = 0;
+            else if (wifi.thread < 0 && !power_state_wake_pending() && (pressed & PSP_CTRL_CROSS)) {
+                if (checkpoint.played.frames) {
+                    progress_retry_at = 0;
+                    continue;
+                }
+                if (!history_can_leave(&view, &history, &history_retry_at, catalog, profile, actions)) continue;
+                if (power_state_exit_requested() || power_state_wake_pending()) continue;
                 if (token_file_logout(settings->executable) == 0) {
                     result = UI_LOGOUT;
                     break;
                 }
                 view.notice = -1;
+                view.confirm_logout = 0;
             }
-            view.confirm_logout = 0;
             continue;
         }
         if ((previous & (PSP_CTRL_START | PSP_CTRL_SELECT)) == (PSP_CTRL_START | PSP_CTRL_SELECT)) {
@@ -992,8 +1369,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
         } else if (pressed & PSP_CTRL_CIRCLE) {
             if (view.details && view.detail_tab == VIDEO && view.video.level > VIDEO_DUB) {
-                --view.video.level;
-                view.video_status = LOADING;
+                reload_video_choices(&view, view.video.level - 1);
             } else if (view.details && view.detail_tab != INFO) view.detail_tab = INFO;
             else if (view.details) {
                 view.details = 0;
@@ -1018,57 +1394,83 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 view.detail_tab = VIDEO;
             } else if (view.detail_tab == VIDEO) {
                 Playback *video = &view.video;
+                if (profile->id <= 0 || history.profile != profile->id || checkpoint.played.frames ||
+                    !network_ready || power_state_network_changed() || generation != power_state_network_generation())
+                    continue;
+                if (view.progress_read_error) {
+                    if (pressed & PSP_CTRL_CROSS)
+                        view.progress_read_error = playback_progress(settings->executable, video, profile->id) != 0;
+                    continue;
+                }
                 if (video->level == VIDEO_PLAYER) {
                     if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
                         video->player = (video->player + 1) % PLAYER_COUNT;
                         view.video_status = VIDEO_OK;
-                    } else if (network_ready && fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
+                    } else if ((pressed & PSP_CTRL_CROSS) && (fetch.thread < 0 || fetch.kind == FETCH_HISTORY) &&
+                               history_store_accepts_playback(&history, profile->id, video->release)) {
+                        if (cancel_fetch(&view, &history, &history_retry_at)) {
+                            reject_active_profile(&view, catalog, profile, actions, &history);
+                            continue;
+                        }
+                        if (!power_state_network_current(generation)) continue;
                         char url[VIDEO_URL_SIZE];
                         view.video_status = -1;
                         render(&view, profile, version, items, count, *selected, page, source);
                         view.video_status = actions->video_url(token, video, url);
-                        if (view.video_status == VIDEO_OK) {
+                        if (view.video_status == CATALOG_AUTH_REQUIRED) {
+                            secret_clear(url, sizeof(url));
+                            reject_active_profile(&view, catalog, profile, actions, &history);
+                            continue;
+                        }
+                        if (view.video_status == VIDEO_OK && power_state_network_current(generation)) {
                             artwork_stop();
-                            int started = 0;
-                            view.video_status = actions->video_launch(url, video, &started);
-                            if (started) {
-                                int dropped = history_queue_push(&history, video->release, video->source, video->episode);
-                                if (dropped) hikari_log("Record history: queue full, dropped release %d", dropped);
-                            }
-                            playback_progress(settings->executable, video, profile->id);
-                            if (power_state_video_interrupted()) hikari_log("Power: restoring catalog display");
-                            sceGuTerm();
-                            init_display(&view);
+                            HistoryStart start = { &history, &view, video };
+                            PlaybackResult played = {0};
+                            view.video_status = actions->video_launch(url, video, record_playback_start, &start, &played);
                             previous = 0xffffffffu;
-                            render(&view, profile, version, items, count, *selected, page, source);
-                            power_state_end_video();
+                            /* The playback owner has already released the power lock.
+                               Keep off GU until the outer loop has processed wake. */
+                            reset_display = 1;
+                            if (playback_set_checkpoint(&checkpoint, video, profile->id, &played))
+                                hikari_log("Playback: invalid progress checkpoint");
+                            progress_retry_at = 0;
+                            history_retry_at = 0;
                             artwork_paused = 1;
                         }
                         secret_clear(url, sizeof(url));
                     }
-                } else if (video->count > 0) {
-                    if (video->level == VIDEO_EPISODE && (pressed & PSP_CTRL_SQUARE))
-                        view.notice = playback_toggle(settings->executable, video, profile->id);
+                } else if (view.video_status == LOADED && video->count > 0) {
+                    if (video->level == VIDEO_EPISODE && (pressed & PSP_CTRL_SQUARE) && !power_state_network_changed()) {
+                        if (playback_toggle(settings->executable, video, profile->id)) view.progress_read_error = 1;
+                        continue;
+                    }
                     if (pressed & PSP_CTRL_UP) video->selected = (video->selected + video->count - 1) % video->count;
                     if (pressed & PSP_CTRL_DOWN) video->selected = (video->selected + 1) % video->count;
-                    if (pressed & PSP_CTRL_CROSS) {
-                        int id = video->choices[video->selected].id;
-                        if (video->level == VIDEO_DUB) video->dub = id;
-                        else if (video->level == VIDEO_SOURCE) video->source = id;
-                        else video->episode = id;
-                        ++video->level;
+                    if ((pressed & PSP_CTRL_CROSS) && !playback_select_choice(video, !power_state_network_changed() &&
+                        generation == power_state_network_generation())) {
                         view.video_status = video->level == VIDEO_PLAYER ? VIDEO_OK : LOADING;
                     }
                 } else if (video->count < 0 && (pressed & PSP_CTRL_CROSS)) view.video_status = LOADING;
             } else if (view.detail_tab == BOOKMARK && view.detail_status != LOADING) {
                 if (pressed & PSP_CTRL_UP) view.bookmark = (view.bookmark + 5) % 6;
                 if (pressed & PSP_CTRL_DOWN) view.bookmark = (view.bookmark + 1) % 6;
-                if (network_ready && fetch.thread < 0 && (pressed & PSP_CTRL_CROSS)) {
+                if (network_ready && profile->id > 0 && (pressed & PSP_CTRL_CROSS) &&
+                    (fetch.thread < 0 || fetch.kind == FETCH_HISTORY)) {
+                    if (cancel_fetch(&view, &history, &history_retry_at)) {
+                        reject_active_profile(&view, catalog, profile, actions, &history);
+                        continue;
+                    }
+                    if (!power_state_network_current(generation)) continue;
                     int old_status = view.detail_status == LOADED || view.bookmark_changed ? view.release.list_status :
                         view.tab == LIBRARY && view.list < FAVORITES ? view.list + 1 : -1;
-                    view.notice = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark) == 0 ? 1 : -1;
-                if (view.notice > 0) {
-                    clear_catalog_cache();
+                    int bookmark = actions->bookmark(token, items[*selected]->id, old_status, view.bookmark);
+                    if (bookmark == CATALOG_AUTH_REQUIRED) {
+                        reject_active_profile(&view, catalog, profile, actions, &history);
+                        continue;
+                    }
+                    view.notice = bookmark == 0 ? 1 : -1;
+                    if (view.notice > 0) {
+                        clear_catalog_cache();
                         view.release.list_status = view.bookmark;
                         view.bookmark_changed = 1;
                         stats_requested = 0;
@@ -1116,7 +1518,11 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             if (pressed & PSP_CTRL_UP) view.option = (view.option + OPTIONS_COUNT - 1) % OPTIONS_COUNT;
             if (pressed & PSP_CTRL_DOWN) view.option = (view.option + 1) % OPTIONS_COUNT;
             if (pressed & PSP_CTRL_CROSS) {
-                if (view.option == SET_EXIT) break;
+                if (view.option == SET_EXIT) {
+                    if (checkpoint.played.frames) { progress_retry_at = 0; continue; }
+                    if (!history_can_leave(&view, &history, &history_retry_at, catalog, profile, actions)) continue;
+                    break;
+                }
                 if (view.option == SET_LOGOUT) { view.confirm_logout = 1; view.notice = 0; continue; }
                 if (view.option == SET_DEBUG) { view.debug = 1; view.notice = 0; continue; }
                 if (view.option == SET_HUBS) {
@@ -1133,25 +1539,38 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             }
         } else if (view.tab == ACCOUNT) {
             if (pressed & PSP_CTRL_CROSS) view.tab = LIBRARY;
-            if (network_ready && (pressed & PSP_CTRL_SELECT) && (fetch.thread < 0 || fetch.kind != FETCH_HISTORY)) {
+            if (network_ready && !checkpoint.played.frames && (pressed & PSP_CTRL_SELECT)) {
                 char id_text[16];
-                atomic_store(&fetch.cancelled, 1);
+                if (cancel_fetch(&view, &history, &history_retry_at)) {
+                    reject_active_profile(&view, catalog, profile, actions, &history);
+                    history_retry_at = 0;
+                }
+                if (power_state_exit_requested() || power_state_network_changed()) continue;
                 sceGuTerm();
+                display_initialized = 0;
                 if (osk_input(ui_string(settings, "ID профиля Anixart", "Anixart profile ID"), id_text, sizeof(id_text)) == 0) {
                     char *end;
                     long id = strtol(id_text, &end, 10);
-                    if (!power_state_network_changed()) finish_fetch();
-                    if (fetch.thread < 0 && end != id_text && !*end && id > 0 && id <= INT_MAX &&
-                        !power_state_network_changed() && actions->profile(token, (int)id, profile) == 0) {
-                        clear_catalog_cache();
+                    Profile verified = { .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+                    ProfileVerification status = PROFILE_UNAVAILABLE;
+                    if (end != id_text && !*end && id > 0 && id <= INT_MAX && power_state_network_current(generation))
+                        status = actions->profile(token, (int)id, &verified);
+                    if (status == PROFILE_CONFIRMED && power_state_network_current(generation)) {
+                        if (profile->id != verified.id) reject_profile(&view, catalog, profile, actions);
+                        else reset_profile_view(&view);
+                        *profile = verified;
+                        actions->bind_profile(profile->id);
+                        if (history.profile == profile->id) history_queue_reauthorize(&history.queue);
                         profile_id_save(settings->executable, token, profile->id);
-                        view.library = (Page){0};
-                        view.more = (Page){0};
                         stats_requested = 0;
+                        history_retry_at = 0;
                         view.notice = 1;
+                    } else if (api_profile_invalidates(profile->id, (int)id, status)) {
+                        reject_active_profile(&view, catalog, profile, actions, &history);
+                        history_retry_at = 0;
                     } else view.notice = -1;
                 }
-                init_display(&view);
+                reset_display = 1;
                 previous = 0xffffffffu;
             }
             if (pressed & PSP_CTRL_TRIANGLE) {
@@ -1164,12 +1583,13 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                    ((pressed & PSP_CTRL_CROSS) && page->status == IDLE))) {
             char query[sizeof(view.query)];
             sceGuTerm();
+            display_initialized = 0;
             int result = osk_input(ui_string(settings, "Поиск аниме", "Search anime"), query, sizeof(query));
             if (result == 0) {
                 snprintf(view.query, sizeof(view.query), "%s", query);
                 *page = (Page){ .status = LOADING };
             }
-            init_display(&view);
+            reset_display = 1;
             previous = 0xffffffffu;
         } else if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
             int forward = !!(pressed & PSP_CTRL_RIGHT);
@@ -1205,8 +1625,7 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
                 view.comment_page = view.reveal = view.notice = 0;
                 view.bookmark_changed = 0;
                 view.video.release = items[*selected]->id;
-                view.video.level = VIDEO_DUB;
-                view.video_status = LOADING;
+                reload_video_choices(&view, VIDEO_DUB);
                 view.release = (ReleaseDetails){0};
                 view.detail_status = LOADING;
                 view.bookmark = 0;
@@ -1215,15 +1634,14 @@ int catalog_ui_run(const Catalog *catalog, Profile *profile, const char *version
             else if (pressed & PSP_CTRL_DOWN) *selected = (*selected + 1) % count;
         }
     }
-    atomic_store(&fetch.cancelled, 1);
-    finish_fetch();
+    cancel_fetch(&view, &history, &history_retry_at);
     if (wifi.thread >= 0) {
         sceKernelWaitThreadEnd(wifi.thread, NULL);
         sceKernelDeleteThread(wifi.thread);
-        if (wifi.status >= 0) power_state_acknowledge_network(wifi.generation);
     }
+    finish_catalog_shutdown(&view, &history, &checkpoint, &display_initialized, reset_display, observed_generation);
     clear_catalog_cache();
-    sceGuTerm();
+    if (display_initialized && !osk_display_owned() && !power_state_wake_pending()) sceGuTerm();
     if (result == UI_LOGOUT) {
         secret_clear(&view, sizeof(view));
         secret_clear(&library, sizeof(library));

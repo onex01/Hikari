@@ -3,6 +3,7 @@
 #include "native_software.h"
 #include "log.h"
 #include "diagnostics.h"
+#include "power_state.h"
 #include <pspkernel.h>
 #include <pspmpeg.h>
 #include <pspaudio.h>
@@ -91,7 +92,10 @@ void decoder_destroy(Decoder *d)
 {
     if (!d) return;
     if (d->frames || d->software) {
-        if (d->swap_vcount == sceDisplayGetVcount()) sceDisplayWaitVblankStart();
+        /* GE was already synchronized by decoder_present; only the swap is
+           pending, and its source is VRAM, not any of the decoder allocations. */
+        if (!power_state_video_interrupted() && d->swap_vcount == sceDisplayGetVcount())
+            sceDisplayWaitVblankStart();
         guSwapBuffersBehaviour(PSP_DISPLAY_SETBUF_IMMEDIATE);
     }
     if (d->channel >= 0) sceAudioChRelease(d->channel);

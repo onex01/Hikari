@@ -6,11 +6,23 @@
 #include "native_avc.h"
 #include "home_hubs.h"
 #include "catalog_disk.h"
+#include "catalog_shutdown.h"
 #include "history_queue.h"
 #include "native_player.h"
 #include "log.h"
+#include "power_state.h"
+#include "storage_sync.h"
+#include "osk.h"
 #include <pspiofilemgr.h>
+#include <pspkerror.h>
+#include <pspthreadman.h>
+#include <psppower.h>
+#include <pspdisplay.h>
+#include <pspgu.h>
+#include <psputility.h>
+#include <psputility_osk.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -234,6 +246,37 @@ static void json_tests(void)
     printf("Synthetic catalog: %zu bytes; bounded JSON peak: %zu bytes\n", n, api_json_peak());
     free(large);
 }
+
+static void own_profile_tests(void)
+{
+    static const struct { const char *json; ProfileVerification status; } cases[] = {
+        {"{\"code\":0,\"is_my_profile\":false,\"profile\":{\"id\":42,\"login\":\"other\"}}", PROFILE_REJECTED},
+        {"{\"code\":0,\"is_my_profile\":true,\"profile\":{\"id\":43}}", PROFILE_REJECTED},
+        {"{\"code\":0,\"is_my_profile\":true,\"profile\":{\"id\":42.5}}", PROFILE_REJECTED},
+        {"{\"code\":0,\"profile\":{\"id\":42}}", PROFILE_REJECTED},
+        {"{\"code\":0,\"is_my_profile\":1,\"profile\":{\"id\":42}}", PROFILE_REJECTED},
+        {"{\"code\":0,\"is_my_profile\":true,\"profile_id\":42}", PROFILE_REJECTED},
+        {"{\"code\":401}", PROFILE_AUTH_REQUIRED},
+        {"{\"code\":403,\"is_my_profile\":false}", PROFILE_AUTH_REQUIRED},
+        {"{\"code\":1,\"is_my_profile\":true,\"profile\":{\"id\":42}}", PROFILE_UNAVAILABLE},
+        {"{\"code\":0,\"is_my_profile\":true,\"profile\":{\"id\":42,\"login\":\"own\"}}", PROFILE_CONFIRMED},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Profile verified = { .watched = -1 };
+        cJSON *root = parse(cases[i].json);
+        assert(api_own_profile(root, 42, &verified) == cases[i].status);
+        if (cases[i].status == PROFILE_CONFIRMED) assert(verified.id == 42 && !strcmp(verified.login, "own"));
+        else assert(!verified.id && !verified.login[0] && verified.watched == -1);
+        cJSON_Delete(root);
+    }
+    assert(!api_profile_invalidates(42, 43, PROFILE_REJECTED));
+    assert(api_profile_invalidates(42, 42, PROFILE_REJECTED));
+    assert(api_profile_invalidates(42, 43, PROFILE_AUTH_REQUIRED));
+    assert(!api_profile_invalidates(42, 42, PROFILE_UNAVAILABLE));
+    assert(api_response_auth_denied(401, -1) && api_response_auth_denied(403, 0));
+    assert(!api_response_auth_denied(402, -1) && !api_response_auth_denied(500, 403));
+    assert(api_response_auth_denied(200, 401) && api_response_auth_denied(200, 402) && api_response_auth_denied(200, 403));
+}
 static void file_tests(void)
 {
     char dir[] = "hikari-test-XXXXXX";
@@ -443,11 +486,13 @@ static PlaybackResult direct_result, hub_result;
 static int direct_status, hub_status;
 static unsigned hub_resume;
 
-int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result)
+int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result,
+                PlaybackStarted started, void *context)
 {
     (void)url;
     *result = hub ? hub_result : direct_result;
     if (hub) hub_resume = resume;
+    if (result->frames && started) started(context);
     return hub ? hub_status : direct_status;
 }
 
@@ -456,9 +501,16 @@ void hikari_log(const char *format, ...)
     (void)format;
 }
 
+void hikari_log_sync(void) {}
+
 int sceIoMkdir(const char *path, SceMode mode)
 {
     return mkdir(path, mode);
+}
+
+static void count_start(void *context)
+{
+    ++*(int *)context;
 }
 
 static void playback_started_tests(void)
@@ -466,34 +518,227 @@ static void playback_started_tests(void)
     const char *url = "https://cdn.example/episode.m3u8";
     const char *executable = "playback/EBOOT.PBP";
     Playback video = { .release = 10, .episode = 7, .count = 1, .choices = {{ .id = 7 }} };
-    int started;
+    int starts = 0;
+    PlaybackResult played;
+    PlaybackCheckpoint checkpoint = {0};
     assert(!mkdir("playback", 0700));
 
     direct_result = (PlaybackResult){ .frames = 1, .position = 42 };
     direct_status = NATIVE_NEEDS_HUB;
-    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_REQUIRED && started);
+    assert(playback_launch_native(executable, url, &video, count_start, &starts, &played) == VIDEO_HUB_REQUIRED);
+    assert(starts == 1 && played.frames == 1);
+    assert(!playback_set_checkpoint(&checkpoint, &video, 1, &played));
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
     playback_progress(executable, &video, 1);
     assert(video.choices[0].seconds == 42);
 
     HubList hubs = { .count = 1, .entries = {{ .host = "hub.example.net", .mode = HUB_OPEN }} };
     assert(!home_hubs_save(executable, &hubs));
     hub_status = -1;
-    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_ERROR && started);
+    assert(playback_launch_native(executable, url, &video, count_start, &starts, &played) == VIDEO_HUB_ERROR);
+    assert(starts == 2 && played.frames == 1);
     assert(hub_resume == 42);
+    assert(!playback_set_checkpoint(&checkpoint, &video, 1, &played));
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
     playback_progress(executable, &video, 1);
     assert(video.choices[0].seconds == 42);
 
-    direct_result = (PlaybackResult){0};
-    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_HUB_ERROR && !started);
-    hub_status = 0;
     hub_result = (PlaybackResult){ .frames = 3, .position = 43 };
-    assert(playback_launch_native(executable, url, &video, 1, &started) == VIDEO_OK && started);
+    hub_status = 0;
+    assert(playback_launch_native(executable, url, &video, count_start, &starts, &played) == VIDEO_OK);
+    assert(starts == 3 && played.frames == 3); /* Direct and hub share one notification. */
+    assert(!playback_set_checkpoint(&checkpoint, &video, 1, &played));
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
     playback_progress(executable, &video, 1);
     assert(video.choices[0].seconds == 43);
+
+    direct_result = hub_result = (PlaybackResult){0};
+    hub_status = -1;
+    assert(playback_launch_native(executable, url, &video, count_start, &starts, &played) == VIDEO_HUB_ERROR);
+    assert(starts == 3 && !played.frames);
+}
+
+static void playback_checkpoint_tests(void)
+{
+    const char *executable = "checkpoint/EBOOT.PBP";
+    const char *legacy = "checkpoint/progress/42-12-0.txt";
+    const char *slot1 = "checkpoint/progress/42-12-0.txt.1", *slot0 = "checkpoint/progress/42-12-0.txt.0";
+    Playback video = { .release = 12, .episode = 0, .count = 1, .choices = {{ .id = 0 }} };
+    PlaybackCheckpoint pending = {0};
+    PlaybackResult played = { .position = 24, .frames = 20, .audio_frames = 32 };
+    assert(!mkdir("checkpoint", 0700) && !mkdir("checkpoint/progress", 0700));
+    FILE *file = fopen(legacy, "wb");
+    assert(file && fputs("12 0\n15 ", file) >= 0 && !fclose(file));
+    playback_progress(executable, &video, 42);
+    assert(video.choices[0].seconds == 12 && !video.choices[0].watched);
+    assert(playback_set_checkpoint(&pending, &video, 0, &played) < 0 && !pending.played.frames);
+    assert(!playback_set_checkpoint(&pending, &video, 42, &played));
+    assert(!symlink("/dev/full", slot1));
+    assert(playback_flush_checkpoint(executable, &pending) < 0 && pending.played.frames == 20);
+    video.release = 34;
+    video.episode = video.choices[0].id = 1; /* User left that title before the retry. */
+    played.position = 72;
+    assert(playback_set_checkpoint(&pending, &video, 99, &played) < 0);
+    assert(!unlink(slot1) && !playback_flush_checkpoint(executable, &pending) && !pending.played.frames);
+    video.release = 12;
+    video.episode = video.choices[0].id = 0;
+    playback_progress(executable, &video, 99);
+    assert(!video.choices[0].seconds);
+    playback_progress(executable, &video, 42);
+    assert(video.choices[0].seconds == 24);
+    assert(!mkdir(slot0, 0700));
+    assert(playback_progress(executable, &video, 42) < 0);
+    assert(video.choices[0].seconds == 24); /* A failed refresh leaves the UI's known value intact. */
+    assert(!playback_set_checkpoint(&pending, &video, 42, &played));
+    assert(playback_flush_checkpoint(executable, &pending) < 0 && pending.played.position == 72);
+    assert(!rmdir(slot0));
+
+    assert(!playback_flush_checkpoint(executable, &pending));
+    assert(!playback_progress(executable, &video, 42));
+    assert(video.choices[0].seconds == 72);
+    assert(!rename(slot0, "checkpoint/newest") && !mkdir(slot0, 0700));
+    assert(playback_progress(executable, &video, 42) < 0 && video.choices[0].seconds == 72);
+    assert(playback_toggle(executable, &video, 42) < 0 && video.choices[0].seconds == 72);
+    assert(!rmdir(slot0) && !rename("checkpoint/newest", slot0));
+    video.choices[0].seconds = 24; /* Toggle must read disk, not write the stale UI value. */
+    assert(!playback_toggle(executable, &video, 42));
+    assert(video.choices[0].seconds == 72 && video.choices[0].watched);
+    video.choices[0].watched = 0; /* Toggle the durable flag, not the stale UI flag. */
+    assert(!playback_toggle(executable, &video, 42));
+    assert(video.choices[0].seconds == 72 && !video.choices[0].watched);
+    assert(!playback_toggle(executable, &video, 42));
+    video.choices[0].watched = 0;
+    assert(!playback_set_checkpoint(&pending, &video, 42, &played));
+    assert(!playback_flush_checkpoint(executable, &pending));
+    assert(!playback_progress(executable, &video, 42) && video.choices[0].seconds == 72 && video.choices[0].watched);
+    assert(!unlink(slot1)); /* Leave a torn newest slot and fall back to legacy. */
+    file = fopen(slot0, "wb");
+    assert(file && fputs("P1 00000002 8", file) >= 0 && !fclose(file));
+    assert(!playback_progress(executable, &video, 42));
+    assert(video.choices[0].seconds == 12);
+    assert(!playback_toggle(executable, &video, 42));
+    playback_progress(executable, &video, 42);
+    assert(video.choices[0].seconds == 12 && video.choices[0].watched);
+    /* The migration never appends to or removes the old file. */
+    char legacy_data[20] = {0};
+    file = fopen(legacy, "rb");
+    assert(file && fread(legacy_data, 1, sizeof(legacy_data), file) == 8 && !fclose(file));
+    assert(!strcmp(legacy_data, "12 0\n15 "));
+}
+
+static void playback_choice_tests(void)
+{
+    Playback video = { .release = 12, .level = VIDEO_DUB, .count = 1, .choices = {{ .id = 21 }} };
+    assert(playback_select_choice(&video, 0) < 0 && video.level == VIDEO_DUB);
+    assert(!playback_select_choice(&video, 1) && video.level == VIDEO_SOURCE && video.dub == 21);
+    assert(!video.count && playback_select_choice(&video, 1) < 0); /* Repeated X during load. */
+    video.count = 1;
+    video.choices[0].id = 32;
+    assert(!playback_select_choice(&video, 1) && video.level == VIDEO_EPISODE && video.source == 32);
+    assert(playback_select_choice(&video, 1) < 0);
+    video.count = 1;
+    video.choices[0].id = 0;
+    assert(!playback_select_choice(&video, 1) && video.level == VIDEO_PLAYER && video.episode == 0);
+    playback_reset_choices(&video, VIDEO_DUB);
+    assert(!video.count && !video.dub && !video.source && !video.episode && video.release == 12);
+    assert(playback_select_choice(&video, 1) < 0);
+}
+
+static int ms0_sync, msfat0_sync, storage_fallbacks;
+static int fail_sync_after;
+
+int __real_fsync(int fd);
+int __wrap_fsync(int fd)
+{
+    if (fail_sync_after && !--fail_sync_after) { errno = EIO; return -1; }
+    return __real_fsync(fd);
+}
+
+static void sync_retry_tests(void)
+{
+    const char *executable = "sync/EBOOT.PBP";
+    const char *h1 = "sync/history-42.1", *h0 = "sync/history-42.0";
+    const char *p1 = "sync/progress/42-12-0.txt.1", *p0 = "sync/progress/42-12-0.txt.0";
+    assert(!mkdir("sync", 0700));
+    HistoryStore history, reopened;
+    assert(!history_store_load(&history, executable, 42));
+    history_queue_push(&history.queue, 12, 3, 1);
+    history.dirty = 1;
+    assert(!history_store_persist(&history, executable) && history.serial == 1);
+    assert(!mkdir(h0, 0700));
+    assert(history_store_load(&history, executable, 42) < 0 && !history.loaded);
+    history_queue_push(&history.queue, 12, 3, 2);
+    history.dirty = 1;
+    assert(!rmdir(h0));
+    fail_sync_after = 1;
+    assert(history_store_persist(&history, executable) < 0 && history.loaded && history.serial == 1 && history.dirty);
+    assert(!history_store_load(&reopened, executable, 42) && reopened.serial == 2 && reopened.queue.entries[0].episode == 2);
+    history_queue_push(&history.queue, 12, 3, 3);
+    fail_sync_after = 1;
+    assert(history_store_persist(&history, executable) < 0 && history.serial == 1);
+    assert(!rename(h0, "sync/pending"));
+    assert(!history_store_load(&reopened, executable, 42) && reopened.serial == 1 && reopened.queue.entries[0].episode == 1);
+    assert(!rename("sync/pending", h0) && !history_store_persist(&history, executable) && history.serial == 2);
+    assert(access(h1, F_OK) == 0);
+
+    PlaybackCheckpoint checkpoint = { .profile = 42, .release = 12, .played = {.position = 24, .frames = 1} };
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
+    Playback video = { .release = 12, .count = 1 };
+    fail_sync_after = 2; /* Confirm old slot, then fail after writing watched into the new slot. */
+    assert(playback_toggle(executable, &video, 42) < 0);
+    checkpoint = (PlaybackCheckpoint){ .profile = 42, .release = 12, .played = {.position = 72, .frames = 1} };
+    fail_sync_after = 1; /* Must not overwrite the confirmed 24s slot on this attempt. */
+    assert(playback_flush_checkpoint(executable, &checkpoint) < 0 && checkpoint.played.frames);
+    assert(!rename(p0, "sync/pending"));
+    assert(!playback_progress(executable, &video, 42) && video.choices[0].seconds == 24 && !video.choices[0].watched);
+    assert(!rename("sync/pending", p0));
+    fail_sync_after = 2;
+    assert(playback_flush_checkpoint(executable, &checkpoint) < 0 && checkpoint.played.frames);
+    assert(!playback_progress(executable, &video, 42) && video.choices[0].seconds == 72);
+    fail_sync_after = 1;
+    assert(playback_flush_checkpoint(executable, &checkpoint) < 0 && checkpoint.played.frames);
+    assert(!rename(p1, "sync/pending"));
+    assert(!playback_progress(executable, &video, 42) && video.choices[0].seconds == 24 && video.choices[0].watched);
+    assert(!rename("sync/pending", p1));
+    assert(!playback_flush_checkpoint(executable, &checkpoint) && !checkpoint.played.frames);
+}
+
+int sceIoSync(const char *device, unsigned int arg)
+{
+    assert(!arg);
+    if (!strcmp(device, "ms0:")) return ms0_sync;
+    if (!strcmp(device, "msfat0:")) { ++storage_fallbacks; return msfat0_sync; }
+    return (int)SCE_KERNEL_ERROR_NODEV;
+}
+
+static void storage_sync_tests(void)
+{
+    assert(!storage_sync_device("ms0:/PSP/GAME/Hikari/history-42.1") && !storage_fallbacks);
+    ms0_sync = (int)SCE_KERNEL_ERROR_UNSUP;
+    assert(!storage_sync_device("ms0:/data") && storage_fallbacks == 1);
+    msfat0_sync = -5;
+    assert(storage_sync_device("ms0:/data") < 0 && storage_fallbacks == 2);
+    msfat0_sync = (int)SCE_KERNEL_ERROR_NODEV;
+    assert(storage_sync_device("ms0:/data") < 0 && storage_fallbacks == 3);
+    ms0_sync = -5;
+    msfat0_sync = 0;
+    assert(storage_sync_device("ms0:/data") < 0 && storage_fallbacks == 3);
+    ms0_sync = (int)SCE_KERNEL_ERROR_NODEV;
+    assert(!storage_sync_device("ms0:/data") && storage_fallbacks == 4);
+    assert(storage_sync_device("ef0:/data") < 0 && !storage_sync_device("host0:/data"));
 }
 
 static void history_queue_tests(void)
 {
+    assert(history_result_from_response(200, 0) == HISTORY_RECORDED);
+    assert(history_result_from_response(0, 0) == HISTORY_RETRY);
+    assert(history_result_from_response(500, 0) == HISTORY_RETRY);
+    assert(history_result_from_response(200, -1) == HISTORY_RETRY);
+    assert(history_result_from_response(200, 1) == HISTORY_RETRY);
+    assert(history_result_from_response(200, 2) == HISTORY_RETRY);
+    for (int code = 401; code <= 403; ++code) assert(history_result_from_response(200, code) == HISTORY_AUTH_REQUIRED);
+    assert(history_result_from_response(401, -1) == HISTORY_AUTH_REQUIRED);
+    assert(history_result_from_response(403, 0) == HISTORY_AUTH_REQUIRED);
     HistoryQueue queue = {0};
     const uint64_t first_attempt = 100, retry_at = first_attempt + 15000000;
     assert(history_queue_ready(&queue, first_attempt) == -1);
@@ -513,7 +758,7 @@ static void history_queue_tests(void)
     assert(queue.count == 2 && queue.entries[0].release == 30);
     assert(queue.entries[1].release == 10 && queue.entries[1].source == 9 && queue.entries[1].episode == 8);
     assert(queue.entries[1].retry_at == 0);
-    history_queue_finish(&queue, 0, HISTORY_REJECTED, first_attempt);
+    history_queue_finish(&queue, 0, HISTORY_RECORDED, first_attempt);
     assert(queue.count == 1 && queue.entries[0].release == 10);
 
     for (int i = 0; i < HISTORY_QUEUE_LIMIT - 1; ++i)
@@ -524,11 +769,493 @@ static void history_queue_tests(void)
     assert(queue.entries[HISTORY_QUEUE_LIMIT - 1].release == 200);
 }
 
-int main(void)
+static void history_store_tests(void)
 {
+    const char *executable = "outbox/EBOOT.PBP";
+    HistoryStore store, reopened, other;
+    assert(!mkdir("outbox", 0700));
+    assert(!history_store_load(&store, executable, 42) && !store.queue.count);
+    history_queue_push(&store.queue, 7, 8, 0);
+    store.dirty = 1;
+    assert(!history_store_save(&store, executable) && !store.dirty);
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == 1);
+    assert(reopened.queue.entries[0].release == 7 && reopened.queue.entries[0].episode == 0);
+    assert(!history_store_load(&other, executable, 43) && !other.queue.count);
+    assert(!history_store_load(&other, executable, 0) && !other.queue.count && !other.loaded);
+    history_queue_push(&other.queue, 9, 0, 0);
+    other.dirty = 1;
+    assert(history_store_save(&other, executable) < 0 && access("outbox/history-0.1", F_OK) != 0);
+
+    history_queue_finish(&store.queue, 0, HISTORY_RETRY, 100);
+    assert(history_queue_ready(&store.queue, 100) == -1);
+    history_queue_finish(&store.queue, 0, HISTORY_AUTH_REQUIRED, 100);
+    assert(history_queue_ready(&store.queue, 1000000000) == -1);
+    assert(!history_store_load(&reopened, executable, 42));
+    assert(history_queue_ready(&reopened.queue, 100) == 0); /* A restart resets retries. */
+    history_queue_push(&store.queue, 7, 9, 10);
+    store.dirty = 1;
+    assert(!history_store_save(&store, executable));
+    assert(!history_store_load(&reopened, executable, 42));
+    assert(reopened.queue.count == 1 && reopened.queue.entries[0].episode == 10);
+
+    /* Setting up an interrupted write to the newest slot leaves its predecessor valid. */
+    FILE *torn = fopen("outbox/history-42.0", "wb");
+    assert(torn && fputs("HKH1\n", torn) >= 0 && !fclose(torn));
+    assert(!history_store_load(&reopened, executable, 42));
+    assert(reopened.queue.count == 1 && reopened.queue.entries[0].episode == 0);
+
+    /* Storage read failure must not silently replace an existing outbox. */
+    assert(!unlink("outbox/history-42.0"));
+    assert(!mkdir("outbox/history-42.0", 0700));
+    assert(history_store_load(&store, executable, 42) < 0 && !store.loaded);
+    history_queue_push(&store.queue, 19, 0, 1);
+    store.dirty = 1;
+    assert(history_store_save(&store, executable) < 0 && store.dirty);
+    assert(!rmdir("outbox/history-42.0"));
+    assert(!history_store_reload(&store, executable) && store.loaded && store.queue.count == 2);
+
+    /* A write error preserves both the RAM entry and the previous good slot. */
+    assert(!symlink("/dev/full", "outbox/history-42.0"));
+    assert(history_store_save(&store, executable) < 0 && store.dirty && store.serial == 1);
+    assert(!unlink("outbox/history-42.0"));
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == 1);
+    assert(!history_store_save(&store, executable));
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == 2);
+
+    /* Do not replay acknowledged writes after a clean restart. */
+    history_queue_finish(&store.queue, 0, HISTORY_RECORDED, 0);
+    history_queue_finish(&store.queue, 0, HISTORY_RECORDED, 0);
+    store.dirty = 1;
+    assert(!history_store_save(&store, executable));
+    assert(!history_store_load(&reopened, executable, 42) && !reopened.queue.count);
+
+    /* A copied nonempty file with a different profile in its header is never replayed. */
+    assert(!link("outbox/history-42.0", "outbox/history-43.0"));
+    assert(!history_store_load(&other, executable, 43) && !other.queue.count);
+
+    /* The slots are fixed size; a complete otherwise valid file with trailing
+       bytes is also rejected in favor of the other slot. */
+    torn = fopen("outbox/history-42.1", "ab");
+    assert(torn && fputc(0, torn) != EOF && !fclose(torn));
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == 2);
+}
+
+static void history_fairness_tests(void)
+{
+    HistoryQueue queue = {0};
+    uint64_t now = 100;
+    for (int i = 0; i < HISTORY_QUEUE_LIMIT; ++i)
+        assert(!history_queue_push(&queue, 100 + i, 2, i));
+    assert(history_queue_dispatch(&queue, now, 1) == -1);
+    for (int i = 0; i < HISTORY_QUEUE_LIMIT; ++i) {
+        assert(history_queue_dispatch(&queue, now, 0) == i);
+        history_queue_finish(&queue, i, HISTORY_RETRY, now); /* Includes cancellation with no ACK. */
+        assert(queue.count == HISTORY_QUEUE_LIMIT);
+        assert(history_queue_dispatch(&queue, now + 999999, 0) == -1);
+        now += 1000000;
+        assert(history_queue_dispatch(&queue, now, 1) == -1);
+    }
+    assert(history_queue_dispatch(&queue, now, 0) == -1);
+    now = 15000100;
+    assert(history_queue_dispatch(&queue, now, 0) == 0);
+    history_queue_finish(&queue, 0, HISTORY_RECORDED, now);
+    assert(queue.count == HISTORY_QUEUE_LIMIT - 1 && queue.entries[0].release == 101);
+    assert(history_queue_dispatch(&queue, now, 0) == -1);
+    assert(history_queue_dispatch(&queue, now + 1000000, 0) == 0);
+
+    history_queue_finish(&queue, 0, HISTORY_AUTH_REQUIRED, now);
+    assert(queue.auth_blocked && history_queue_dispatch(&queue, now + 90000000, 0) == -1);
+    assert(history_queue_push(&queue, 101, 4, 8) == 0); /* New local view must not bypass the auth block. */
+    history_queue_finish(&queue, 0, HISTORY_RECORDED, now); /* An ACK alone isn't reauthorization. */
+    assert(queue.auth_blocked && history_queue_dispatch(&queue, now + 90000000, 0) == -1);
+    history_queue_reauthorize(&queue);
+    assert(!queue.auth_blocked && history_queue_dispatch(&queue, now + 1000000, 0) == 0);
+}
+
+static void deferred_shutdown_tests(void)
+{
+    const char *executable = "shutdown/EBOOT.PBP";
+    const char *outbox = "shutdown/history-42.1", *progress = "shutdown/progress/42-12-0.txt.1";
+    assert(!mkdir("shutdown", 0700) && !mkdir("shutdown/progress", 0700));
+    HistoryStore history, disk;
+    assert(!history_store_load(&history, executable, 42));
+    assert(!history_queue_push(&history.queue, 12, 5, 0));
+    history.dirty = 1;
+    PlaybackCheckpoint checkpoint = { .profile = 42, .release = 12, .episode = 0,
+                                       .played = { .frames = 10, .position = 72 } };
+    CatalogShutdown shutdown = {.start = 100};
+    assert(!symlink("/dev/full", outbox) && !symlink("/dev/full", progress));
+    assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, 100, 1) == SHUTDOWN_RETRY);
+    assert(!shutdown.attempts && shutdown.pending == (SHUTDOWN_OUTBOX | SHUTDOWN_CHECKPOINT));
+    assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, 200, 0) == SHUTDOWN_RETRY);
+    assert(shutdown.attempts == 1 && history.dirty && checkpoint.played.frames);
+    assert(!unlink(outbox));
+    assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, 2000200, 0) == SHUTDOWN_RETRY);
+    assert(shutdown.attempts == 2 && !history.dirty && shutdown.pending == SHUTDOWN_CHECKPOINT);
+    assert(!history_store_load(&disk, executable, 42) && disk.queue.count == 1);
+    assert(!unlink(progress));
+    assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, 4000200, 0) == SHUTDOWN_DONE);
+    assert(shutdown.attempts == 3 && !checkpoint.played.frames && !shutdown.pending);
+    Playback video = {.release = 12, .count = 1};
+    assert(!playback_progress(executable, &video, 42) && video.choices[0].seconds == 72);
+
+    history.dirty = 1;
+    const char *blocked = "shutdown/history-42.0";
+    assert(!symlink("/dev/full", blocked));
+    shutdown = (CatalogShutdown){.start = 100};
+    for (uint64_t t = 100; t < SHUTDOWN_BUDGET_US + 100; t += 2000000)
+        assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, t, 0) == SHUTDOWN_RETRY);
+    assert(shutdown.attempts == 3);
+    assert(catalog_shutdown_step(&shutdown, &history, &checkpoint, executable, SHUTDOWN_BUDGET_US + 100, 0) == SHUTDOWN_UNSAVED);
+    assert(history.dirty && shutdown.pending == SHUTDOWN_OUTBOX);
+    assert(!history_store_load(&disk, executable, 42) && disk.queue.count == 1); /* Existing slot is untouched. */
+}
+
+static void history_leave_tests(void)
+{
+    const char *executable = "leave/EBOOT.PBP", *path = "leave/history-42.1";
+    HistoryStore store, reopened;
+    assert(!mkdir("leave", 0700));
+    assert(!history_store_load(&store, executable, 42));
+    for (int i = 0; i < HISTORY_QUEUE_LIMIT; ++i) history_queue_push(&store.queue, 100 + i, 2, i);
+    store.dirty = 1;
+    assert(!history_store_accepts_playback(&store, 0, 100));
+    assert(!history_store_accepts_playback(&store, 43, 100));
+    assert(!history_store_accepts_playback(&store, 42, 200));
+    assert(history_store_accepts_playback(&store, 42, 100));
+
+    assert(!symlink("/dev/full", path));
+    assert(history_store_persist(&store, executable) < 0 && store.dirty); /* Exit must stay alive. */
+    assert(history_store_rebind(&store, executable, 0) < 0 && store.profile == 42);
+    assert(history_store_rebind(&store, executable, 43) < 0 && store.profile == 42);
+    assert(store.queue.count == HISTORY_QUEUE_LIMIT && store.queue.entries[0].release == 100 && store.serial == 0);
+    assert(!unlink(path));
+    assert(!history_store_rebind(&store, executable, 43));
+    assert(store.profile == 43 && store.loaded && !store.dirty && !store.queue.count);
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == HISTORY_QUEUE_LIMIT);
+
+    /* Cancel/join may deliver a late ACK. Retry its removal before allowing exit. */
+    history_queue_finish(&reopened.queue, 0, HISTORY_RECORDED, 0);
+    reopened.dirty = 1;
+    assert(!mkdir("leave/history-42.0", 0700));
+    assert(history_store_persist(&reopened, executable) < 0 && reopened.dirty);
+    assert(!rmdir("leave/history-42.0") && !history_store_persist(&reopened, executable) && !reopened.dirty);
+    assert(!history_store_load(&reopened, executable, 42));
+    assert(reopened.queue.count == HISTORY_QUEUE_LIMIT - 1 && reopened.queue.entries[0].release == 101);
+
+    /* Rebind also preserves an outbox that started in RAM after a failed load. */
+    assert(!rename(path, "leave/old.1") && !mkdir(path, 0700));
+    assert(history_store_load(&store, executable, 42) < 0 && !store.loaded);
+    assert(!history_queue_push(&store.queue, 200, 3, 4));
+    store.dirty = 1;
+    assert(history_store_rebind(&store, executable, 0) < 0);
+    assert(!store.loaded && store.dirty && store.profile == 42 && store.queue.entries[0].release == 200);
+    history_queue_finish(&store.queue, 0, HISTORY_AUTH_REQUIRED, 100);
+    assert(!rmdir(path) && !rename("leave/old.1", path));
+    assert(!history_store_persist(&store, executable) && store.queue.auth_blocked);
+    assert(history_queue_dispatch(&store.queue, 2000000, 0) == -1);
+    assert(!history_store_rebind(&store, executable, 0) && !store.queue.count);
+    assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == HISTORY_QUEUE_LIMIT);
+    assert(reopened.queue.entries[HISTORY_QUEUE_LIMIT - 1].release == 200);
+}
+
+static SceKernelCallbackFunction power_callback;
+static int lock_result, locks, unlocks;
+static uint64_t clock_us;
+static int startup_connect_attempts, startup_connect_result, startup_resleep;
+static int startup_requests, startup_request_result, startup_request_sleeps;
+static int gu_live, gu_inits, gu_terms, osk_status, osk_shutdowns, osk_fail_shutdown, osk_home_on_update, osk_fail_status;
+static SceUtilityOskParams *osk_parameters;
+
+int sceGuInit(void) { assert(!gu_live); gu_live = 1; ++gu_inits; return 0; }
+void sceGuTerm(void) { assert(gu_live && osk_status == PSP_UTILITY_DIALOG_NONE); gu_live = 0; ++gu_terms; }
+int sceGuStart(int type, void *list) { assert(type == GU_DIRECT && list && gu_live); return 0; }
+int sceGuFinish(void) { assert(gu_live); return 0; }
+int sceGuSync(int mode, int what) { assert(gu_live && mode == GU_SYNC_FINISH && what == GU_SYNC_WHAT_DONE); return 0; }
+void sceGuDrawBuffer(int psm, void *fbp, int fbw) { assert(psm == GU_PSM_8888 && !fbp && fbw == 512); }
+void sceGuDispBuffer(int w, int h, void *fbp, int fbw) { assert(w == 480 && h == 272 && fbp && fbw == 512); }
+void sceGuOffset(unsigned int x, unsigned int y) { assert(x && y); }
+void sceGuViewport(int x, int y, int w, int h) { assert(x && y && w && h); }
+void sceGuScissor(int x, int y, int w, int h) { assert(!x && !y && w && h); }
+void sceGuEnable(int state) { assert(state == GU_SCISSOR_TEST); }
+int sceGuDisplay(int state) { assert(state == GU_TRUE && gu_live); return 0; }
+void sceGuClear(int flags) { assert(flags == GU_COLOR_BUFFER_BIT && gu_live); }
+void sceGuClearColor(unsigned int color) { assert(color && gu_live); }
+void *sceGuSwapBuffers(void) { assert(gu_live); return NULL; }
+int sceDisplayWaitVblankStart(void) { assert(gu_live); return 0; }
+int sceUtilityGetSystemParamInt(int id, int *value) { assert(id && value); return 0; }
+
+int sceUtilityOskInitStart(SceUtilityOskParams *params)
+{
+    assert(gu_live && osk_status == PSP_UTILITY_DIALOG_NONE);
+    osk_parameters = params;
+    osk_status = PSP_UTILITY_DIALOG_VISIBLE;
+    return 0;
+}
+
+int sceUtilityOskUpdate(int n)
+{
+    assert(n == 1 && gu_live && osk_status == PSP_UTILITY_DIALOG_VISIBLE);
+    if (osk_home_on_update) {
+        osk_home_on_update = 0;
+        power_state_request_exit();
+    } else {
+        osk_parameters->data->outtext[0] = 'A';
+        osk_parameters->data->result = PSP_UTILITY_OSK_RESULT_CHANGED;
+        osk_status = PSP_UTILITY_DIALOG_QUIT;
+    }
+    return 0;
+}
+
+int sceUtilityOskGetStatus(void)
+{
+    assert(gu_live && osk_parameters->data->outtext);
+    if (osk_fail_status) return -1;
+    int status = osk_status;
+    if (status == PSP_UTILITY_DIALOG_FINISHED) osk_status = PSP_UTILITY_DIALOG_NONE;
+    return status;
+}
+
+int sceUtilityOskShutdownStart(void)
+{
+    assert(gu_live && osk_status == PSP_UTILITY_DIALOG_QUIT);
+    ++osk_shutdowns;
+    if (osk_fail_shutdown) { if (osk_fail_shutdown > 0) --osk_fail_shutdown; return -1; }
+    osk_status = PSP_UTILITY_DIALOG_FINISHED;
+    return 0;
+}
+
+int sceKernelCreateCallback(const char *name, SceKernelCallbackFunction callback, void *context)
+{
+    assert(name && !context);
+    power_callback = callback;
+    return 7;
+}
+
+int sceKernelDeleteCallback(SceUID callback)
+{
+    assert(callback == 7);
+    return 0;
+}
+
+int scePowerRegisterCallback(int slot, SceUID callback)
+{
+    assert(slot == -1 && callback == 7);
+    return 0;
+}
+
+int scePowerLock(int argument)
+{
+    assert(!argument);
+    ++locks;
+    return lock_result;
+}
+
+int scePowerUnlock(int argument)
+{
+    assert(!argument);
+    ++unlocks;
+    return 0;
+}
+
+SceInt64 sceKernelGetSystemTimeWide(void)
+{
+    return clock_us;
+}
+
+int sceKernelDelayThread(SceUInt delay)
+{
+    clock_us += delay;
+    return 0;
+}
+
+static int mock_startup_connect(void)
+{
+    ++startup_connect_attempts;
+    assert(!power_state_wake_pending());
+    if (startup_resleep) {
+        startup_resleep = 0;
+        power_callback(1, PSP_POWER_CB_POWER_SWITCH, NULL);
+        power_callback(1, PSP_POWER_CB_RESUMING, NULL);
+    }
+    return startup_connect_result;
+}
+
+static int mock_startup_ready(void)
+{
+    return power_state_connect_startup(1, mock_startup_connect);
+}
+
+static int mock_startup_request(void *context)
+{
+    assert(context == &startup_requests);
+    ++startup_requests;
+    if (!startup_request_sleeps) return 0;
+    startup_request_sleeps = 0;
+    power_callback(1, PSP_POWER_CB_POWER_SWITCH, NULL);
+    power_callback(1, PSP_POWER_CB_RESUME_COMPLETE, NULL);
+    return startup_request_result;
+}
+
+static void power_state_tests(void)
+{
+    assert(power_state_begin_video() < 0 && !locks);
+    power_state_register();
+    lock_result = -1;
+    assert(power_state_begin_video() < 0 && locks == 1);
+    power_state_end_video();
+    assert(!unlocks);
+    lock_result = 0;
+    assert(!power_state_begin_video() && locks == 2);
+    power_callback(1, PSP_POWER_CB_POWER_SWITCH, NULL);
+    assert(power_state_video_interrupted() && power_state_wake_pending() && !unlocks);
+    power_state_end_video();
+    power_state_end_video();
+    assert(unlocks == 1 && power_state_wake_pending());
+    assert(power_state_begin_video() < 0 && locks == 2);
+
+    power_callback(1, PSP_POWER_CB_RESUMING, NULL);
+    assert(power_state_network_generation() == 1 && power_state_wake_pending());
+    power_callback(1, PSP_POWER_CB_RESUMING, NULL);
+    assert(power_state_network_generation() == 1);
+    power_callback(1, PSP_POWER_CB_RESUME_COMPLETE, NULL);
+    assert(!power_state_wake_pending() && power_state_network_changed());
+    /* A still-owned HTTPS worker blocks restore, but its join is enough to
+       make restore runnable at the same generation, with no controller input. */
+    unsigned int wake_generation = power_state_network_generation();
+    assert(!power_state_wifi_due(1, 0, 0, clock_us));
+    assert(!power_state_wifi_due(0, 1, 0, clock_us));
+    assert(!power_state_wifi_due(0, 0, clock_us + 1, clock_us));
+    assert(power_state_wifi_due(0, 0, 0, clock_us));
+    assert(power_state_network_generation() == wake_generation);
+    assert(!power_state_network_current(wake_generation));
+    power_state_acknowledge_network(0);
+    assert(power_state_network_changed());
+    power_state_acknowledge_network(1);
+    assert(!power_state_network_changed());
+    assert(power_state_network_current(1) && !power_state_network_current(0));
+    assert(!power_state_wifi_due(0, 0, 0, clock_us));
+
+    /* No wake callback: a stale GOT_IP is no reason to reuse pre-sleep sockets. */
+    power_callback(1, PSP_POWER_CB_POWER_SWITCH, NULL);
+    assert(!power_state_network_current(1)); /* Even before RESUMING increments the generation. */
+    power_state_poll_wake(1);
+    clock_us = 1000000;
+    power_state_poll_wake(0);
+    assert(power_state_wake_pending() && power_state_network_generation() == 1);
+    power_state_poll_wake(1);
+    assert(!power_state_wake_pending() && power_state_network_generation() == 2);
+    power_callback(1, PSP_POWER_CB_RESUME_COMPLETE, NULL);
+    assert(!power_state_wake_pending() && power_state_network_generation() == 2);
+
+    /* Repeated sleep invalidates an in-flight recovery; incomplete wake has a fallback. */
+    power_callback(1, PSP_POWER_CB_SUSPENDING, NULL);
+    power_callback(1, PSP_POWER_CB_RESUMING, NULL);
+    power_state_acknowledge_network(2);
+    assert(power_state_network_changed());
+    power_state_poll_wake(1);
+    clock_us += 1000000;
+    power_state_poll_wake(1);
+    assert(!power_state_wake_pending() && power_state_network_generation() == 3);
+    power_callback(1, PSP_POWER_CB_RESUME_COMPLETE, NULL);
+    assert(!power_state_wake_pending() && power_state_network_generation() == 3);
+    startup_connect_result = -1;
+    assert(power_state_connect_startup(1, mock_startup_connect) < 0);
+    assert(power_state_network_changed() && startup_connect_attempts == 1);
+    startup_connect_result = 0;
+    startup_resleep = 1;
+    assert(!power_state_connect_startup(1, mock_startup_connect));
+    assert(!power_state_network_changed() && startup_connect_attempts == 3 && power_state_network_generation() == 4);
+    assert(!power_state_connect_startup(1, mock_startup_connect) && startup_connect_attempts == 3);
+    startup_request_sleeps = 1;
+    startup_request_result = -1;
+    assert(!power_state_request_startup(mock_startup_ready, mock_startup_request, &startup_requests, 1));
+    assert(startup_requests == 2 && startup_connect_attempts == 4 && !power_state_network_changed());
+    startup_request_sleeps = 1;
+    assert(power_state_request_startup(mock_startup_ready, mock_startup_request, &startup_requests, 0) < 0);
+    assert(startup_requests == 3 && startup_connect_attempts == 5 && !power_state_network_changed());
+    startup_request_sleeps = 1;
+    startup_request_result = 0;
+    assert(!power_state_request_startup(mock_startup_ready, mock_startup_request, &startup_requests, 1));
+    assert(startup_requests == 4 && startup_connect_attempts == 6 && !power_state_network_changed());
+    char input[8];
+    assert(!osk_input("test", input, sizeof(input)) && !strcmp(input, "A"));
+    assert(!osk_display_owned() && gu_inits == 1 && gu_terms == 1 && osk_shutdowns == 1);
+    assert(!power_state_begin_video());
+    osk_home_on_update = 1;
+    assert(osk_input("exit", input, sizeof(input)) < 0 && !input[0]);
+    assert(osk_display_owned() && gu_inits == 2 && gu_terms == 1 && osk_shutdowns == 1);
+    assert(osk_input("not a second owner", input, sizeof(input)) < 0 && gu_inits == 2);
+    osk_shutdown_poll(); /* VISIBLE -> QUIT, doesn't hand off display yet. */
+    assert(osk_display_owned() && gu_terms == 1 && osk_shutdowns == 1);
+    osk_fail_shutdown = 1;
+    osk_shutdown_poll(); /* Shutdown failure is not release. */
+    assert(osk_display_owned() && gu_terms == 1 && osk_shutdowns == 2);
+    osk_shutdown_poll(); /* Retry accepted. */
+    osk_shutdown_poll(); /* FINISHED is still active until NONE. */
+    assert(osk_display_owned() && gu_terms == 1 && osk_shutdowns == 3);
+    osk_shutdown_poll();
+    assert(!osk_display_owned() && gu_terms == 2 && !osk_parameters->data->outtext[0]);
+    power_state_request_exit();
+    assert(power_state_exit_requested() && power_state_video_interrupted() && unlocks == 1);
+    power_state_end_video();
+    assert(power_state_begin_video() < 0 && unlocks == 2 && locks == 3);
+    assert(power_state_connect_startup(0, mock_startup_connect) < 0 && startup_connect_attempts == 6);
+}
+
+static void osk_permanent_failure_test(int status_failure)
+{
+    char input[8];
+    osk_fail_status = status_failure;
+    osk_fail_shutdown = status_failure ? 0 : -1;
+    assert(osk_input("broken", input, sizeof(input)) < 0 && !input[0]);
+    assert(clock_us >= 2000000 && clock_us < 2100000 && power_state_exit_requested());
+    assert(osk_display_owned() && gu_inits == 1 && !gu_terms);
+    assert(osk_input("no reuse", input, sizeof(input)) < 0 && gu_inits == 1);
+    osk_shutdown_poll();
+    assert(osk_display_owned() && !gu_terms);
+    osk_fail_status = osk_fail_shutdown = 0;
+    osk_status = PSP_UTILITY_DIALOG_QUIT;
+    osk_shutdown_poll();
+    osk_shutdown_poll();
+    assert(osk_display_owned() && !gu_terms);
+    osk_shutdown_poll();
+    assert(!osk_display_owned() && gu_terms == 1);
+    puts(status_failure ? "Bounded OSK GetStatus error passed." : "Bounded OSK ShutdownStart error passed.");
+}
+
+static void hls_terminal_tail_test(void)
+{
+    atomic_uint written = 188;
+    unsigned seen = atomic_load(&written);
+    atomic_store(&written, 376); /* Producer queued the last packet before publishing done. */
+    assert(native_hls_tail(188, seen, &written, 0) == 0);
+    assert(native_hls_tail(188, seen, &written, 1) == 188);
+    assert(native_hls_tail(376, 376, &written, 1) == 0);
+    assert(native_hls_tail(188, seen, &written, -1) == 188);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) {
+        assert(!strcmp(argv[1], "osk-status") || !strcmp(argv[1], "osk-shutdown"));
+        osk_permanent_failure_test(!strcmp(argv[1], "osk-status"));
+        return 0;
+    }
     catalog_disk_tests();
     history_queue_tests();
+    history_fairness_tests();
+    deferred_shutdown_tests();
+    history_store_tests();
+    history_leave_tests();
+    own_profile_tests();
+    power_state_tests();
     playback_started_tests();
+    playback_checkpoint_tests();
+    playback_choice_tests();
+    storage_sync_tests();
+    sync_retry_tests();
+    hls_terminal_tail_test();
     hub_settings_tests();
     http_keep_alive_tests();
     http_range_tests();
@@ -550,6 +1277,6 @@ int main(void)
     assert(!strcmp(encoded, "a%20%26%3D%25%2B%D1%8F"));
     assert(url_encode("&", encoded, 3) < 0);
     json_tests(); file_tests(); video_tests();
-    puts("All HTTP, JSON, URL encoding, token-file, history queue and native media tests passed.");
+    puts("All HTTP, JSON, URL encoding, token-file, history queue, power state and native media tests passed.");
     return 0;
 }

@@ -218,6 +218,16 @@ int api_code(const cJSON *root, int *code)
     *code = item->valueint;
     return 0;
 }
+int api_http_auth_denied(int status)
+{
+    return status == 401 || status == 403;
+}
+
+int api_response_auth_denied(int http_status, int json_code)
+{
+    return api_http_auth_denied(http_status) ||
+           (http_status == 200 && (json_code == 401 || json_code == 402 || json_code == 403));
+}
 int api_login_token(const cJSON *root, char token[TOKEN_CAPACITY])
 {
     int code;
@@ -410,6 +420,31 @@ int api_profile(const cJSON *root, Profile *profile)
     if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(identity, "watched_episode_count")))
         profile->watched = episode_count(identity, "watched_episode_count");
     return 0;
+}
+
+ProfileVerification api_own_profile(const cJSON *root, int expected_id, Profile *profile)
+{
+    int code;
+    if (api_code(root, &code)) return PROFILE_UNAVAILABLE;
+    if (api_response_auth_denied(200, code)) return PROFILE_AUTH_REQUIRED;
+    if (code != 0) return PROFILE_UNAVAILABLE;
+    const cJSON *own = cJSON_GetObjectItemCaseSensitive(root, "is_my_profile");
+    /* /profile/<id> is the only source of a verified ID. /profile/info,
+       search and local settings can only supply a lookup candidate. */
+    const cJSON *identity = cJSON_GetObjectItemCaseSensitive(root, "profile");
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(identity, "id");
+    if (!cJSON_IsTrue(own) || expected_id <= 0 || !cJSON_IsNumber(id) || id->valuedouble != expected_id)
+        return PROFILE_REJECTED;
+    Profile candidate = *profile;
+    if (api_profile(root, &candidate) || candidate.id != expected_id) return PROFILE_REJECTED;
+    *profile = candidate;
+    return PROFILE_CONFIRMED;
+}
+
+int api_profile_invalidates(int active_id, int requested_id, ProfileVerification result)
+{
+    return active_id > 0 && (result == PROFILE_AUTH_REQUIRED ||
+           (result == PROFILE_REJECTED && active_id == requested_id));
 }
 
 int api_profile_search_id(const cJSON *root, const char *login)
