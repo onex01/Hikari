@@ -169,6 +169,58 @@ class KodikTests(unittest.TestCase):
                         release.set()
                         worker.join()
 
+    def test_encoder_size_check_is_rate_limited_but_final_size_is_exact(self):
+        job = home_hub.Job(SOURCE, state="pending")
+        cancelled = threading.Event()
+        with TemporaryDirectory() as directory, patch.object(home_hub.time, "monotonic", return_value=100.0), \
+             patch.object(home_hub, "output_size", return_value=0) as size:
+            path = Path(directory)
+
+            def encode(args, should_stop):
+                playlist = Path(args[-1])
+                playlist.touch()
+                playlist.with_name("segment00000.ts").touch()
+                for _ in range(5):
+                    self.assertFalse(should_stop())
+                return True
+
+            hub = home_hub.Hub(path, b"", encode)
+            self.assertTrue(hub.transcode_media(path, FIRST, cancelled, deadline=200.0))
+            self.assertEqual(size.call_count, 2, "one bounded scan plus the exact final scan")
+
+    def test_encoder_stops_when_next_size_sample_crosses_limit(self):
+        job = home_hub.Job(SOURCE, state="pending")
+        cancelled = threading.Event()
+        clock = iter((100.0, 101.1))
+        with TemporaryDirectory() as directory, patch.object(home_hub.time, "monotonic", side_effect=lambda: next(clock)), \
+             patch.object(home_hub, "output_size", side_effect=(0, home_hub.MAX_BYTES)) as size:
+            path = Path(directory)
+
+            def encode(args, should_stop):
+                self.assertFalse(should_stop())
+                self.assertTrue(should_stop())
+                return True
+
+            hub = home_hub.Hub(path, b"", encode)
+            self.assertFalse(hub.transcode_media(path, FIRST, cancelled, deadline=200.0))
+            self.assertEqual(size.call_count, 2)
+
+    def test_encoder_final_size_check_rejects_oversized_success(self):
+        cancelled = threading.Event()
+        with TemporaryDirectory() as directory, patch.object(home_hub.time, "monotonic", return_value=100.0), \
+             patch.object(home_hub, "output_size", side_effect=(0, home_hub.MAX_BYTES + 1)) as size:
+            path = Path(directory)
+
+            def encode(args, should_stop):
+                playlist = Path(args[-1])
+                playlist.touch()
+                self.assertFalse(should_stop())
+                return True
+
+            hub = home_hub.Hub(path, b"", encode)
+            self.assertFalse(hub.transcode_media(path, FIRST, cancelled, deadline=200.0))
+            self.assertEqual(size.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

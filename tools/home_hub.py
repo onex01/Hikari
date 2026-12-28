@@ -435,16 +435,26 @@ class Hub:
             deadline = time.monotonic() + JOB_TIMEOUT
 
         def should_stop():
+            nonlocal next_size_check
             if cancelled.wait(0.25) or self.stopping.is_set():
                 return True
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 print("Home hub: conversion exceeded the time limit", flush=True)
                 return True
-            if output_size(directory) >= MAX_BYTES:
-                print("Home hub: conversion exceeded the disk limit", flush=True)
-                return True
+            # FFmpeg is polled every 250 ms, but rescanning every segment on
+            # each poll gets increasingly expensive for event playlists. Keep
+            # cancellation and deadline checks immediate while sampling the
+            # directory at a bounded rate. The exact size is checked again
+            # after a successful encoder exit below.
+            if now >= next_size_check:
+                next_size_check = now + 1.0
+                if output_size(directory) >= MAX_BYTES:
+                    print("Home hub: conversion exceeded the disk limit", flush=True)
+                    return True
             return allow_start is not None and not allow_start()
 
+        next_size_check = 0.0
         encoded = self.encode(args, should_stop)
         playlist = directory / "index.m3u8"
         if not encoded:
