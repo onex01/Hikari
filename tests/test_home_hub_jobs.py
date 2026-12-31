@@ -101,6 +101,14 @@ class HubJobTests(unittest.TestCase):
         self.assertEqual((video['codec_name'], video['width'], video['height']), ('h264', 480, 270))
         self.assertIn(video['profile'], ('Baseline', 'Constrained Baseline'))
         self.assertEqual((audio['codec_name'], audio['profile'], audio['sample_rate']), ('aac', 'LC', '44100'))
+        # Only the first AAC frame per PES has a file position. The PSP feeds
+        # audio as the TS arrives, so a valid stream can still starve playback.
+        packets = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                                  '-show_entries', 'packet=pos,pts_time', '-of', 'json', 'pipe:0'],
+                                 input=media, stdout=subprocess.PIPE, timeout=10, check=True)
+        starts = [float(p['pts_time']) for p in json.loads(packets.stdout)['packets'] if 'pos' in p]
+        self.assertGreater(len(starts), 1)
+        self.assertLess(max(b - a for a, b in zip(starts, starts[1:])), 0.05)
         subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', 'pipe:0', '-f', 'null', '-'],
                        input=media, timeout=10, check=True)
 

@@ -473,7 +473,9 @@ class Hub:
                 "-level:v", "3.0", "-refs", "3", "-bf", "0", "-g", "24", "-sc_threshold", "0", "-threads", "2",
                 "-b:v", "450k", "-maxrate", "600k", "-bufsize", "1200k",
                 "-c:a", "aac", "-profile:a", "aac_low", "-ac", "2", "-ar", "44100", "-b:a", "96k",
-                "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
+                # PSP consumes PES packets in wire order. Flush each AAC frame
+                # instead of buffering several video frames' worth of audio.
+                "-muxdelay", "0", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
                 "-hls_segment_type", "mpegts",
                 "-hls_segment_filename", str(directory / "segment%05d.ts"), str(directory / "index.m3u8")]
         if deadline is None:
