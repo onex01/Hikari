@@ -255,6 +255,8 @@ class Job:
     cancelled: threading.Event = field(default_factory=threading.Event)
     accessed: float = field(default_factory=time.monotonic)
     published: bool = False
+    submitted: float = field(default_factory=time.monotonic)
+    playlist_opened: bool = False
 
 
 class Hub:
@@ -394,7 +396,9 @@ class Hub:
         ready = False
         try:
             if not job.cancelled.is_set() and not self.stopping.is_set():
-                if urlsplit(job.source).netloc in KODIK_HOSTS:
+                host = urlsplit(job.source).netloc
+                print(f"Home hub: {host} starting after {time.monotonic() - job.submitted:.3f}s in queue", flush=True)
+                if host in KODIK_HOSTS:
                     ready = self.transcode_kodik(directory, job)
                 else:
                     with self.lock:
@@ -415,6 +419,8 @@ class Hub:
                 self._discard(identity)
             elif ready:
                 print("Home hub: episode ready", flush=True)
+            elif not self.stopping.is_set():
+                print(f"Home hub: {urlsplit(job.source).netloc} failed after {job.accessed - job.submitted:.3f}s", flush=True)
 
     def transcode_kodik(self, directory, job):
         started = time.monotonic()
@@ -577,6 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404)
         identity, name = match.groups()
         hub = self.server.hub
+        startup = None
         with hub.lock:
             job = hub.jobs.get(identity)
             state = job.state if job else "missing"
@@ -589,11 +596,16 @@ class Handler(BaseHTTPRequestHandler):
                                     and (directory / "segment00001.ts").is_file()):
                 try:
                     file = (directory / name).open("rb")
+                    if name == "index.m3u8" and not job.playlist_opened:
+                        job.playlist_opened = True
+                        startup = job.accessed - job.submitted
                 except FileNotFoundError:
                     pass
         if not file:
             return self.reply({"queued": 503, "pending": 503, "failed": 502}.get(state, 404))
         with file:
+            if startup is not None:
+                print(f"Home hub: {urlsplit(job.source).netloc} first playlist opened after {startup:.3f}s", flush=True)
             size = os.fstat(file.fileno()).st_size
             start = 0
             byte_range = self.headers.get("Range")
@@ -688,7 +700,9 @@ def read_encoder_errors(stderr, reasons):
     patterns = {
         "upstream HTTP error": rb"\b(?:http error|server returned)\s+(\d{3})\b",
         "upstream TLS error": rb"certificate|tls handshake|ssl error",
-        "upstream network error": rb"timed? out|connection reset|connection refused|resolve hostname|network is unreachable",
+        "upstream timeout": rb"timed? out|timeout error",
+        "upstream DNS error": rb"resolve hostname|name or service not known|failure in name resolution",
+        "upstream connection error": rb"connection reset|connection refused|network is unreachable",
         "stream read error": rb"error (?:reading|when loading)|invalid data|input/output error|premature end",
         "encoder setup error": rb"unknown encoder|error initializing|unrecognized option|matches no streams",
     }

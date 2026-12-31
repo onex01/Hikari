@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+import io
 import json
 from pathlib import Path
 import shutil
@@ -47,6 +48,29 @@ class HubJobTests(unittest.TestCase):
             return response.status, response.read()
         finally:
             connection.close()
+
+    def test_encoder_errors_use_fixed_categories(self):
+        reasons = {}
+        home_hub.read_encoder_errors(io.BytesIO(
+            b'Failed to resolve hostname private.invalid\nConnection timed out\n'
+            b'Connection refused https://private.invalid/media?token=private\n'), reasons)
+        self.assertEqual(set(reasons.values()), {'upstream timeout', 'upstream DNS error',
+                                                 'upstream connection error'})
+
+    def test_startup_logs_only_first_playlist_and_no_capabilities(self):
+        source = SOURCE.format(1) + '?token=private'
+        with patch('builtins.print') as output:
+            status, identity = self.hub.submit(source, VIEWER)
+            self.assertEqual(status, 200)
+            self.assertTrue(self.encoded.wait(2))
+            for _ in range(2):
+                status, _ = self.request(identity, 'index.m3u8', **{'X-Hikari-Progressive': '1'})
+                self.assertEqual(status, 200)
+            log = '\n'.join(call.args[0] for call in output.call_args_list)
+            self.assertEqual(log.count('first playlist opened'), 1)
+            self.assertIn('in queue', log)
+            for secret in ('private', identity, VIEWER):
+                self.assertNotIn(secret, log)
 
     def hold_cleanup(self, target):
         entered = threading.Event()
