@@ -265,6 +265,8 @@ class Hub:
         self.mode = mode
         self.pairing = pairing
         self.lock = threading.Lock()
+        self.slots = threading.Condition(self.lock)
+        self.retiring = set()
         self.jobs = {}
         self.workers = {}
         self.worker_limit = workers
@@ -280,7 +282,13 @@ class Hub:
                 job.state = "pending"
                 worker = threading.Thread(target=self.transcode, args=(identity, job))
                 self.workers[identity] = worker
-                worker.start()
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # Never leave a non-started thread for shutdown to join.
+                    del self.workers[identity]
+                    job.state = "failed"
+                    print("Home hub: could not start encoder thread", flush=True)
 
     def allowed(self, address, authorization):
         if self.mode == "home":
@@ -302,22 +310,57 @@ class Hub:
             self.pairing = None
             return 200, self.key
 
+    def _detach_locked(self, identity):
+        # Caller holds the lock. Stop publishing before releasing it, but keep
+        # the directory charged against the limit until removal finishes.
+        del self.jobs[identity]
+        self.retiring.add(identity)
+
+    def _discard(self, identity):
+        try:
+            shutil.rmtree(self.directory / identity, ignore_errors=True)
+        finally:
+            with self.slots:
+                self.retiring.remove(identity)
+                self.slots.notify_all()
+
+    def shutdown(self):
+        with self.slots:
+            self.stopping.set()
+            self.slots.notify_all()
+            active = list(self.workers.values())
+        for worker in active:
+            worker.join()
+        # HTTP threads and cancelled encoders may still own a detached path.
+        with self.slots:
+            self.slots.wait_for(lambda: not self.retiring)
+
     def submit(self, source, viewer=None):
         if not valid_source(source):
             return 400, None
-        with self.lock:
-            if self.stopping.is_set():
-                return 503, None
-            for identity, job in self.jobs.items():
-                if job.source == source and not job.cancelled.is_set() and job.state != "failed":
-                    if len(job.viewers) >= 128 and viewer not in job.viewers:
-                        return 429, None
-                    job.viewers.add(viewer)
-                    job.accessed = time.monotonic()
+        while True:
+            with self.slots:
+                if self.stopping.is_set():
+                    return 503, None
+                for identity, job in self.jobs.items():
+                    if job.source == source and not job.cancelled.is_set() and job.state != "failed":
+                        if len(job.viewers) >= 128 and viewer not in job.viewers:
+                            return 429, None
+                        job.viewers.add(viewer)
+                        job.accessed = time.monotonic()
+                        return 200, identity
+                if sum(job.state == "queued" for job in self.jobs.values()) >= 2 * self.worker_limit:
+                    return 429, None
+                if len(self.jobs) + len(self.retiring) < 6 * self.worker_limit:
+                    identity = secrets.token_hex(16)
+                    (self.directory / identity).mkdir()
+                    self.jobs[identity] = Job(source, viewers={viewer})
+                    self.start_queued()
                     return 200, identity
-            if sum(job.state == "queued" for job in self.jobs.values()) >= 2 * self.worker_limit:
-                return 429, None
-            if len(self.jobs) >= 6 * self.worker_limit:
+                if self.retiring:
+                    # Another request may be freeing a slot for this very source.
+                    self.slots.wait()
+                    continue
                 now = time.monotonic()
                 candidates = [(key, job) for key, job in self.jobs.items()
                               if job.state == "failed" or (job.state == "ready" and
@@ -325,26 +368,26 @@ class Hub:
                 if not candidates:
                     return 429, None
                 oldest = min(candidates, key=lambda item: item[1].accessed)[0]
-                del self.jobs[oldest]
-                shutil.rmtree(self.directory / oldest, ignore_errors=True)
-            identity = secrets.token_hex(16)
-            (self.directory / identity).mkdir()
-            self.jobs[identity] = Job(source, viewers={viewer})
-            self.start_queued()
-            return 200, identity
+                self._detach_locked(oldest)
+            self._discard(oldest)
+            # Recheck shutdown, sharing and queue capacity after releasing the lock.
 
     def cancel(self, identity, viewer):
         with self.lock:
+            if self.stopping.is_set():
+                return 503
             job = self.jobs.get(identity)
             if not job or viewer not in job.viewers:
                 return 404
             job.viewers.remove(viewer)
-            if not job.viewers and job.state in ("queued", "pending"):
-                job.cancelled.set()
-                if job.state == "queued":
-                    del self.jobs[identity]
-                    (self.directory / identity).rmdir()
-            return 200
+            if job.viewers or job.state not in ("queued", "pending"):
+                return 200
+            job.cancelled.set()
+            if job.state == "pending":
+                return 200  # The encoder still owns its files.
+            self._detach_locked(identity)
+        self._discard(identity)
+        return 200
 
     def transcode(self, identity, job):
         directory = self.directory / identity
@@ -364,11 +407,13 @@ class Hub:
                 job.state = "ready" if ready else "failed"
                 job.accessed = time.monotonic()
                 del self.workers[identity]
-                if job.cancelled.is_set():
-                    del self.jobs[identity]
-                    shutil.rmtree(directory, ignore_errors=True)
+                cancelled = job.cancelled.is_set()
+                if cancelled:
+                    self._detach_locked(identity)
                 self.start_queued()
-            if ready:
+            if cancelled:
+                self._discard(identity)
+            elif ready:
                 print("Home hub: episode ready", flush=True)
 
     def transcode_kodik(self, directory, job):
@@ -627,11 +672,7 @@ def serve(state, host, pairing, encode, stop, mode="home", pin=None, workers=2):
         except KeyboardInterrupt:
             pass
         finally:
-            with server.hub.lock:
-                server.hub.stopping.set()
-                active = list(server.hub.workers.values())
-            for worker in active:
-                worker.join()
+            server.hub.shutdown()
 
 
 def openssl_certificate(host, certificate, private_key):

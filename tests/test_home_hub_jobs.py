@@ -1,0 +1,173 @@
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import patch
+
+from tools import home_hub
+
+
+SOURCE = 'https://cache.libria.fun/{}.mp4'
+VIEWER = 'a' * 32
+SECOND = 'b' * 32
+
+
+class HubJobTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.hub = home_hub.Hub(self.root, b'', self.encode, mode='open', workers=1)
+        self.pool = self.enterContext(ThreadPoolExecutor(4))
+        self.server = self.enterContext(home_hub.Server(('127.0.0.1', 0), home_hub.Handler))
+        self.server.hub = self.hub
+        self.pool.submit(self.server.serve_forever, poll_interval=0.02)
+        self.addCleanup(self.server.shutdown)
+        self.encoded = threading.Event()
+        self.finish = threading.Event()
+        self.addCleanup(self.hub.shutdown)
+        self.addCleanup(self.finish.set)
+
+    def encode(self, args, should_stop):
+        path = Path(args[-1])
+        path.write_bytes(b'#EXTM3U\n')
+        for i in range(2):
+            (path.parent / f'segment{i:05d}.ts').write_bytes(b'segment')
+        self.encoded.set()
+        return self.finish.wait(5)
+
+    def request(self, identity, name, **headers):
+        connection = HTTPConnection(*self.server.server_address, timeout=2)
+        try:
+            connection.request('POST' if name == 'cancel' else 'GET', f'/jobs/{identity}/{name}', headers=headers)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def hold_cleanup(self, target):
+        entered = threading.Event()
+        release = threading.Event()
+        original = shutil.rmtree
+
+        def slow(path, *args, **kwargs):
+            if path == self.root / target:
+                entered.set()
+                if not release.wait(8):
+                    raise TimeoutError('cleanup did not resume')
+            return original(path, *args, **kwargs)
+
+        self.enterContext(patch.object(shutil, 'rmtree', side_effect=slow))
+        self.addCleanup(release.set)
+        return entered, release
+
+    def test_failed_worker_start_does_not_consume_a_slot(self):
+        with patch.object(threading.Thread, 'start', side_effect=RuntimeError):
+            _, failed = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertEqual(self.request(failed, 'index.m3u8'), (502, b''))
+        self.assertFalse(self.hub.workers)
+        status, retry = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(retry, failed)
+        self.assertTrue(self.encoded.wait(2))
+
+    def fill_cache(self):
+        ids = [f'{i:032x}' for i in range(6)]
+        for i, identity in enumerate(ids):
+            directory = self.root / identity
+            directory.mkdir()
+            (directory / 'segment00000.ts').write_bytes(b'segment')
+            self.hub.jobs[identity] = home_hub.Job(SOURCE.format(i), state='ready',
+                                                   viewers={VIEWER} if i else set())
+        return ids
+
+    def test_shutdown_waits_for_cleanup_and_wakes_submitters(self):
+        ids = self.fill_cache()
+        entered, release = self.hold_cleanup(ids[0])
+        evicting = self.pool.submit(self.hub.submit, SOURCE.format('new'), VIEWER)
+        self.assertTrue(entered.wait(2))
+        waiting = threading.Event()
+        wait = self.hub.slots.wait
+
+        def signal_wait(*args, **kwargs):
+            waiting.set()
+            return wait(*args, **kwargs)
+
+        with patch.object(self.hub.slots, 'wait', side_effect=signal_wait):
+            other = self.pool.submit(self.hub.submit, SOURCE.format('other'), SECOND)
+            self.assertTrue(waiting.wait(2))
+            self.assertEqual(len(list(self.root.iterdir())), 6)
+            shutdown = self.pool.submit(self.hub.shutdown)
+            self.assertEqual(other.result(2), (503, None))
+            self.assertFalse(shutdown.done())
+            release.set()
+            shutdown.result(2)
+        self.assertEqual(evicting.result(2), (503, None))
+        self.assertFalse(self.hub.retiring)
+        self.assertFalse(self.hub.workers)
+        self.assertFalse((self.root / ids[0]).exists())
+
+    def test_eviction_does_not_block_other_viewers(self):
+        ids = self.fill_cache()
+        entered, release = self.hold_cleanup(ids[0])
+        new = self.pool.submit(self.hub.submit, SOURCE.format('new'), VIEWER)
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.request(ids[1], 'cancel', **{'X-Hikari-Viewer': VIEWER}), (200, b''))
+        self.assertEqual(self.request(ids[2], 'segment00000.ts', Range='bytes=3-'), (206, b'ment'))
+        self.assertEqual(self.request(ids[0], 'segment00000.ts'), (404, b''))
+        shared = self.pool.submit(self.hub.submit, SOURCE.format(2), SECOND)
+        self.assertEqual(shared.result(2), (200, ids[2]))
+        same = self.pool.submit(self.hub.submit, SOURCE.format('new'), SECOND)
+        release.set()
+        self.assertEqual(new.result(2), same.result(2))
+        self.assertEqual(new.result()[0], 200)
+        self.assertEqual(self.hub.jobs[new.result()[1]].viewers, {VIEWER, SECOND})
+        self.assertEqual(set(self.hub.jobs), {path.name for path in self.root.iterdir()})
+        self.assertEqual(len(self.hub.jobs), 6)
+        self.assertIn(ids[1], self.hub.jobs)
+
+    def test_cancel_queued_job_keeps_active_stream_available(self):
+        _, active = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertTrue(self.encoded.wait(2))
+        _, queued = self.hub.submit(SOURCE.format(2), SECOND)
+        entered, release = self.hold_cleanup(queued)
+        cancel = self.pool.submit(self.hub.cancel, queued, SECOND)
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.request(queued, 'index.m3u8'), (404, b''))
+        self.assertEqual(self.request(active, 'segment00000.ts', **{'X-Hikari-Progressive': '1'}), (200, b'segment'))
+        release.set()
+        self.assertEqual(cancel.result(2), 200)
+        self.assertFalse((self.root / queued).exists())
+
+    def test_cancel_running_job_starts_next_before_cleanup_finishes(self):
+        status, first = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertEqual(status, 200)
+        self.assertTrue(self.encoded.wait(2))
+        self.assertEqual(self.hub.submit(SOURCE.format(1), SECOND), (200, first))
+        self.assertEqual(self.hub.cancel(first, VIEWER), 200)
+        self.assertFalse(self.hub.jobs[first].cancelled.is_set())
+        self.assertEqual(self.request(first, 'index.m3u8'), (503, b''))
+        self.assertEqual(self.request(first, 'index.m3u8', **{'X-Hikari-Progressive': '1'}), (200, b'#EXTM3U\n'))
+        _, next_job = self.hub.submit(SOURCE.format(2), VIEWER)
+        self.assertEqual(self.request(next_job, 'index.m3u8'), (503, b''))
+        _, queued = self.hub.submit(SOURCE.format(3), VIEWER)
+        self.assertEqual(self.hub.submit(SOURCE.format(4), VIEWER), (429, None))
+        self.assertEqual(self.hub.cancel(queued, VIEWER), 200)
+        self.assertFalse((self.root / queued).exists())
+        entered, release = self.hold_cleanup(first)
+        first_worker = self.hub.workers[first]
+        self.encoded.clear()
+        self.assertEqual(self.hub.cancel(first, SECOND), 200)
+        self.finish.set()
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(self.encoded.wait(2))
+        with self.hub.lock:
+            worker = self.hub.workers.get(next_job)
+        if worker:
+            worker.join(2)
+        self.assertEqual(self.request(first, 'index.m3u8'), (404, b''))
+        self.assertEqual(self.request(next_job, 'segment00000.ts'), (200, b'segment'))
+        release.set()
+        first_worker.join(2)
+        self.assertFalse((self.root / first).exists())
