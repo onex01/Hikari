@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
@@ -61,6 +63,46 @@ class HubJobTests(unittest.TestCase):
         self.enterContext(patch.object(shutil, 'rmtree', side_effect=slow))
         self.addCleanup(release.set)
         return entered, release
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and ffprobe')
+    def test_shared_stream_decodes_after_one_viewer_leaves(self):
+        # Keep the actual output options. A synthetic input avoids CDN and account access.
+        def encode(args, should_stop):
+            if not self.finish.wait(5):
+                return False
+            inputs = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                      'testsrc2=size=640x360:rate=24:duration=4[out0];anullsrc=r=44100:cl=stereo:d=4[out1]']
+            return home_hub.process_encoder('ffmpeg')(inputs + args[args.index('-map'):], should_stop)
+
+        self.hub.encode = encode
+        status, identity = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.hub.submit(SOURCE.format(1), SECOND), (200, identity))
+        self.assertEqual(self.hub.cancel(identity, VIEWER), 200)
+        worker = self.hub.workers[identity]
+        self.finish.set()
+        worker.join(15)
+        self.assertFalse(worker.is_alive())
+        status, playlist = self.request(identity, 'index.m3u8')
+        self.assertEqual(status, 200)
+        self.assertIn(b'#EXT-X-ENDLIST', playlist)
+        segments = []
+        for name in playlist.decode().splitlines():
+            if name.endswith('.ts'):
+                status, data = self.request(identity, name)
+                self.assertEqual(status, 200)
+                segments.append(data)
+        self.assertGreaterEqual(len(segments), 2)
+        media = b''.join(segments)
+        probe = subprocess.run(['ffprobe', '-v', 'error', '-of', 'json', '-show_entries',
+                                'stream=codec_name,width,height,profile,sample_rate', 'pipe:0'],
+                               input=media, stdout=subprocess.PIPE, timeout=10, check=True)
+        video, audio = json.loads(probe.stdout)['streams']
+        self.assertEqual((video['codec_name'], video['width'], video['height']), ('h264', 480, 270))
+        self.assertIn(video['profile'], ('Baseline', 'Constrained Baseline'))
+        self.assertEqual((audio['codec_name'], audio['profile'], audio['sample_rate']), ('aac', 'LC', '44100'))
+        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', 'pipe:0', '-f', 'null', '-'],
+                       input=media, timeout=10, check=True)
 
     def test_failed_worker_start_does_not_consume_a_slot(self):
         with patch.object(threading.Thread, 'start', side_effect=RuntimeError):
