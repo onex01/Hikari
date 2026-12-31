@@ -25,7 +25,9 @@ typedef struct {
 } HistoryStore;
 
 int history_queue_push(HistoryQueue *queue, int release, int source, int episode);
-int history_store_accepts_playback(const HistoryStore *store, int profile, int release);
+typedef enum { HISTORY_UNAVAILABLE, HISTORY_ALLOW, HISTORY_REPLACE_OLDEST, HISTORY_WAIT_STORAGE } HistoryPlayback;
+int history_pending_count(const HistoryStore *store, int profile);
+HistoryPlayback history_playback_policy(const HistoryStore *store, int profile, int release);
 int history_queue_ready(const HistoryQueue *queue, uint64_t now);
 uint64_t history_queue_due_at(const HistoryQueue *queue);
 int history_queue_dispatch(const HistoryQueue *queue, uint64_t now, int foreground_pending);

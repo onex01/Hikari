@@ -331,7 +331,7 @@ static void render_debug(View *view)
     if (view->notice) ui_font_text(24, 213, 432, 0, accent, TR("Снимок записан в hikari.log", "Snapshot written to hikari.log"));
 }
 
-static void render_video(View *view, const Profile *profile)
+static void render_video(View *view, const Profile *profile, HistoryPlayback policy)
 {
     Playback *video = &view->video;
     static const char *const ru[] = { "Озвучка", "Источник", "Серия", "Плеер" };
@@ -354,6 +354,16 @@ static void render_video(View *view, const Profile *profile)
     if (video->level == VIDEO_PLAYER) {
         ui_font_text(25, 121, 420, 0, accent,
                      TR("Нативный плеер Hikari", "Hikari native player"));
+        if (policy == HISTORY_WAIT_STORAGE || policy == HISTORY_UNAVAILABLE) {
+            ui_font_wrap(25, 150, 425, 3, accent, policy == HISTORY_WAIT_STORAGE ?
+                TR("Очередь истории полна. Для запуска дождитесь записи на карту.",
+                   "History queue full. Wait for it to save to storage before playing.") :
+                TR("Дождитесь проверки профиля и загрузки истории.", "Wait for profile verification and history loading."));
+            return;
+        }
+        if (policy == HISTORY_REPLACE_OLDEST && view->video_status != -1)
+            ui_font_text(25, 147, 425, 0, accent,
+                TR("Запуск может вытеснить старейшую запись из очереди", "Playback may replace the oldest pending history entry"));
         const char *message = "";
         switch (view->video_status) {
         case -1: message = TR("Проверяем поток и ждём первые сегменты. O: назад.",
@@ -398,7 +408,7 @@ static void render_video(View *view, const Profile *profile)
     }
 }
 
-static void render_details(View *view, const Release *summary, const Profile *profile)
+static void render_details(View *view, const Release *summary, const Profile *profile, HistoryPlayback policy)
 {
     const ReleaseDetails *detail = &view->release;
     const Release *release = detail->release.id && (detail->release.title[0] || detail->release.title_ru[0]) ?
@@ -449,7 +459,7 @@ static void render_details(View *view, const Release *summary, const Profile *pr
             ui_font_text(25, 104, 72, 0, white, label);
         }
     } else if (view->detail_tab == VIDEO) {
-        render_video(view, profile);
+        render_video(view, profile, policy);
     } else {
         for (int i = 0; i <= 5; ++i) {
             snprintf(label, sizeof(label), "%s %s", view->bookmark == i ? ">" : " ",
@@ -461,7 +471,8 @@ static void render_details(View *view, const Release *summary, const Profile *pr
     }
 }
 
-static void render(View *view, const Profile *profile, const char *version, const Release **items,
+static void render(View *view, const Profile *profile, const HistoryStore *history, const char *version,
+                   const Release **items,
                    size_t count, size_t selected, const Page *page, const Catalog *source)
 {
     size_t start = selected / ROWS * ROWS;
@@ -497,7 +508,12 @@ static void render(View *view, const Profile *profile, const char *version, cons
     ui_font_target(view->offset);
     ui_font_text(14, 4, 120, 1, accent, "Hikari");
     ui_font_text(403, 9, 64, 0, muted, version);
-    if (view->wifi_recovering)
+    int pending = history_pending_count(history, profile->id);
+    if (pending && !view->wifi_recovering) {
+        char status[80];
+        snprintf(status, sizeof(status), TR("История в очереди (%d)", "History pending (%d)"), pending);
+        ui_font_text(106, 9, 285, 0, pending == HISTORY_QUEUE_LIMIT ? accent : muted, status);
+    } else if (view->wifi_recovering)
         ui_font_text(220, 9, 172, 0, muted, TR("Восстанавливаем Wi-Fi…", "Restoring Wi-Fi…"));
     for (int i = 0; i < TABS; ++i)
         ui_font_text(17 + i * 93, 34, 86, 0, i == view->tab ? white : muted, TR(tabs[i], tabs_en[i]));
@@ -517,7 +533,10 @@ static void render(View *view, const Profile *profile, const char *version, cons
         present(view);
         return;
     } else if (view->details) {
-        render_details(view, items[selected], profile);
+        HistoryPlayback policy = HISTORY_ALLOW;
+        if (view->detail_tab == VIDEO && view->video.level == VIDEO_PLAYER)
+            policy = history_playback_policy(history, profile->id, view->video.release);
+        render_details(view, items[selected], profile, policy);
         footer = TR("L/R: раздел  Вверх/вниз: листать  O: назад", "L/R: section  Up/down: browse  O: back");
         if (view->detail_tab == BOOKMARK) footer = TR("L/R: раздел  Вверх/вниз: список  X: сохранить", "L/R: section  Up/down: list  X: save");
         if (view->detail_tab == INFO) footer = TR("L/R: раздел  X: смотреть  △: в список  O: назад", "L/R: section  X: watch  △: add to list  O: back");
@@ -525,6 +544,10 @@ static void render(View *view, const Profile *profile, const char *version, cons
         if (view->detail_tab == VIDEO) footer = TR("L/R: раздел  Вверх/вниз: выбор  X: далее  O: назад", "L/R: section  Up/down: select  X: next  O: back");
         if (view->detail_tab == VIDEO && view->video.level == VIDEO_EPISODE)
             footer = TR("□: просмотрено / нет  X: плеер  O: назад", "□: toggle watched  X: player  O: back");
+        if (view->detail_tab == VIDEO && view->video.level == VIDEO_PLAYER)
+            footer = policy == HISTORY_WAIT_STORAGE || policy == HISTORY_UNAVAILABLE || view->wifi_recovering ||
+                     view->progress_warning || view->video_status == -1 ?
+                TR("O: назад", "O: back") : TR("X: запустить  O: назад", "X: play  O: back");
         if (view->detail_tab == VIDEO && view->progress_read_error)
             footer = TR("X: повторить чтение  O: назад", "X: retry reading  O: back");
         if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
@@ -1156,7 +1179,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
             if (!power_state_network_current(generation)) continue;
             artwork_request("", ART_THUMBNAIL);
             if (!power_state_network_current(generation)) continue;
-            render(&view, profile, version, items, count, *selected, page, source);
+            render(&view, profile, &history, version, items, count, *selected, page, source);
             int choices = actions->video_choices(token, &view.video);
             if (choices == CATALOG_AUTH_REQUIRED) {
                 reject_active_profile(&view, catalog, profile, actions, &history);
@@ -1174,7 +1197,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
         }
         if (network_ready && fetch.thread < 0 && view.details && view.detail_tab == COMMENTS && view.comment_count == -2) {
             if (!power_state_network_current(generation)) continue;
-            render(&view, profile, version, items, count, *selected, page, source);
+            render(&view, profile, &history, version, items, count, *selected, page, source);
             int comments = actions->comments(token, view.video.release, view.comment_page,
                 view.comments, sizeof(view.comments) / sizeof(view.comments[0]));
             if (comments == CATALOG_AUTH_REQUIRED) {
@@ -1199,7 +1222,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
         }
         if (power_state_exit_requested() || power_state_wake_pending() ||
             generation != power_state_network_generation() || (network_ready && !power_state_network_current(generation))) continue;
-        render(&view, profile, version, items, count, *selected, page, source);
+        render(&view, profile, &history, version, items, count, *selected, page, source);
         unsigned int pressed = 0, idle_frames = 0;
         /* Only a failed thread start can change the queue inside this input loop. */
         uint64_t history_due = history_queue_due_at(&history.queue);
@@ -1252,7 +1275,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                 if (power_state_exit_requested() || power_state_wake_pending() ||
                     generation != power_state_network_generation()) break;
                 idle_frames = 0;
-                render(&view, profile, version, items, count, *selected, page, source);
+                render(&view, profile, &history, version, items, count, *selected, page, source);
             }
             if (!pressed) sceKernelDelayThread(16000);
         }
@@ -1410,8 +1433,9 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                     if (pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN)) {
                         video->player = (video->player + 1) % PLAYER_COUNT;
                         view.video_status = VIDEO_OK;
-                    } else if ((pressed & PSP_CTRL_CROSS) && (fetch.thread < 0 || fetch.kind == FETCH_HISTORY) &&
-                               history_store_accepts_playback(&history, profile->id, video->release)) {
+                    } else if ((pressed & PSP_CTRL_CROSS) && (fetch.thread < 0 || fetch.kind == FETCH_HISTORY)) {
+                        HistoryPlayback policy = history_playback_policy(&history, profile->id, video->release);
+                        if (policy == HISTORY_UNAVAILABLE || policy == HISTORY_WAIT_STORAGE) continue;
                         if (cancel_fetch(&view, &history, &history_retry_at)) {
                             reject_active_profile(&view, catalog, profile, actions, &history);
                             continue;
@@ -1419,7 +1443,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                         if (!power_state_network_current(generation)) continue;
                         char url[VIDEO_URL_SIZE];
                         view.video_status = -1;
-                        render(&view, profile, version, items, count, *selected, page, source);
+                        render(&view, profile, &history, version, items, count, *selected, page, source);
                         view.video_status = actions->video_url(token, video, url);
                         if (view.video_status == CATALOG_AUTH_REQUIRED) {
                             secret_clear(url, sizeof(url));

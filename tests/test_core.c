@@ -859,7 +859,12 @@ static void history_fairness_tests(void)
         assert(history_queue_dispatch(&queue, now, 1) == -1);
     }
     assert(history_queue_dispatch(&queue, now, 0) == -1);
-    assert(history_queue_due_at(&queue) == 15000100);
+    uint64_t due = history_queue_due_at(&queue);
+    assert(due == 15000100);
+    for (uint64_t tick = now - 1000000; tick <= due; tick += 16000) {
+        int scheduled = tick >= due ? history_queue_dispatch(&queue, tick, 0) : -1;
+        assert(scheduled == history_queue_dispatch(&queue, tick, 0));
+    }
     now = 15000100;
     assert(history_queue_dispatch(&queue, now, 0) == 0);
     history_queue_finish(&queue, 0, HISTORY_RECORDED, now);
@@ -924,10 +929,16 @@ static void history_leave_tests(void)
     assert(!history_store_load(&store, executable, 42));
     for (int i = 0; i < HISTORY_QUEUE_LIMIT; ++i) history_queue_push(&store.queue, 100 + i, 2, i);
     store.dirty = 1;
-    assert(!history_store_accepts_playback(&store, 0, 100));
-    assert(!history_store_accepts_playback(&store, 43, 100));
-    assert(!history_store_accepts_playback(&store, 42, 200));
-    assert(history_store_accepts_playback(&store, 42, 100));
+    assert(history_playback_policy(&store, 0, 100) == HISTORY_UNAVAILABLE);
+    assert(history_playback_policy(&store, 43, 100) == HISTORY_UNAVAILABLE);
+    assert(history_playback_policy(&store, 42, 200) == HISTORY_WAIT_STORAGE);
+    assert(history_playback_policy(&store, 42, 100) == HISTORY_ALLOW);
+    assert(!history_pending_count(&store, 0) && !history_pending_count(&store, 43));
+    assert(history_pending_count(&store, 42) == HISTORY_QUEUE_LIMIT);
+    store.queue.auth_blocked = 1;
+    assert(!history_pending_count(&store, 42) && history_queue_due_at(&store.queue) == UINT64_MAX);
+    assert(history_playback_policy(&store, 42, 100) == HISTORY_UNAVAILABLE);
+    history_queue_reauthorize(&store.queue);
 
     assert(!symlink("/dev/full", path));
     assert(history_store_persist(&store, executable) < 0 && store.dirty); /* Exit must stay alive. */
@@ -939,8 +950,13 @@ static void history_leave_tests(void)
     assert(store.profile == 43 && store.loaded && !store.dirty && !store.queue.count);
     assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == HISTORY_QUEUE_LIMIT);
 
+    assert(history_pending_count(&reopened, 42) == HISTORY_QUEUE_LIMIT);
+    assert(history_playback_policy(&reopened, 42, 200) == HISTORY_REPLACE_OLDEST);
+    assert(history_playback_policy(&reopened, 42, 100) == HISTORY_ALLOW);
     /* Cancel/join may deliver a late ACK. Retry its removal before allowing exit. */
     history_queue_finish(&reopened.queue, 0, HISTORY_RECORDED, 0);
+    assert(history_pending_count(&reopened, 42) == HISTORY_QUEUE_LIMIT - 1);
+    assert(history_playback_policy(&reopened, 42, 200) == HISTORY_ALLOW);
     reopened.dirty = 1;
     assert(!mkdir("leave/history-42.0", 0700));
     assert(history_store_persist(&reopened, executable) < 0 && reopened.dirty);
@@ -952,6 +968,7 @@ static void history_leave_tests(void)
     assert(!rename(path, "leave/old.1") && !mkdir(path, 0700));
     assert(history_store_load(&store, executable, 42) < 0 && !store.loaded);
     assert(!history_queue_push(&store.queue, 200, 3, 4));
+    assert(!history_pending_count(&store, 42)); /* Partial RAM data while the disk is unreadable. */
     store.dirty = 1;
     assert(history_store_rebind(&store, executable, 0) < 0);
     assert(!store.loaded && store.dirty && store.profile == 42 && store.queue.entries[0].release == 200);

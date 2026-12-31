@@ -29,15 +29,20 @@ int history_queue_push(HistoryQueue *queue, int release, int source, int episode
     return dropped;
 }
 
-int history_store_accepts_playback(const HistoryStore *store, int profile, int release)
+int history_pending_count(const HistoryStore *store, int profile)
 {
-    if (profile <= 0 || store->profile != profile) return 0;
-    if (!store->dirty || store->queue.count < HISTORY_QUEUE_LIMIT) return 1;
-    /* Coalescing a later episode of the same release is allowed, but never
-       evict a RAM-only record to make room for an unrelated release. */
+    if (profile <= 0 || store->profile != profile || !store->loaded || store->queue.auth_blocked) return 0;
+    return store->queue.count;
+}
+
+HistoryPlayback history_playback_policy(const HistoryStore *store, int profile, int release)
+{
+    if (profile <= 0 || store->profile != profile || store->queue.auth_blocked) return HISTORY_UNAVAILABLE;
+    if (store->queue.count < HISTORY_QUEUE_LIMIT) return HISTORY_ALLOW;
+    /* A later episode of the same release needs no extra slot. */
     for (int i = 0; i < store->queue.count; ++i)
-        if (store->queue.entries[i].release == release) return 1;
-    return 0;
+        if (store->queue.entries[i].release == release) return HISTORY_ALLOW;
+    return store->dirty ? HISTORY_WAIT_STORAGE : HISTORY_REPLACE_OLDEST;
 }
 
 int history_queue_ready(const HistoryQueue *queue, uint64_t now)
