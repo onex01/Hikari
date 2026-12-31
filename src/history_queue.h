@@ -27,6 +27,7 @@ typedef struct {
 int history_queue_push(HistoryQueue *queue, int release, int source, int episode);
 int history_store_accepts_playback(const HistoryStore *store, int profile, int release);
 int history_queue_ready(const HistoryQueue *queue, uint64_t now);
+uint64_t history_queue_due_at(const HistoryQueue *queue);
 int history_queue_dispatch(const HistoryQueue *queue, uint64_t now, int foreground_pending);
 void history_queue_finish(HistoryQueue *queue, int index, HistoryResult result, uint64_t now);
 void history_queue_reauthorize(HistoryQueue *queue);

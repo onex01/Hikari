@@ -741,15 +741,18 @@ static void history_queue_tests(void)
     assert(history_result_from_response(403, 0) == HISTORY_AUTH_REQUIRED);
     HistoryQueue queue = {0};
     const uint64_t first_attempt = 100, retry_at = first_attempt + 15000000;
+    assert(history_queue_due_at(&queue) == UINT64_MAX);
     assert(history_queue_ready(&queue, first_attempt) == -1);
     assert(history_queue_push(&queue, 10, 2, 7) == 0);
     assert(history_queue_ready(&queue, first_attempt) == 0);
     history_queue_finish(&queue, 0, HISTORY_RETRY, first_attempt);
     assert(history_queue_ready(&queue, retry_at - 1) == -1);
+    assert(history_queue_due_at(&queue) == retry_at);
     assert(history_queue_ready(&queue, retry_at) == 0);
 
     assert(history_queue_push(&queue, 20, 3, 1) == 0);
     assert(history_queue_ready(&queue, first_attempt) == 1);
+    assert(history_queue_due_at(&queue) == first_attempt + 1000000);
     history_queue_finish(&queue, 1, HISTORY_RECORDED, first_attempt);
     assert(queue.count == 1 && queue.entries[0].release == 10 && queue.entries[0].episode == 7);
 
@@ -856,6 +859,7 @@ static void history_fairness_tests(void)
         assert(history_queue_dispatch(&queue, now, 1) == -1);
     }
     assert(history_queue_dispatch(&queue, now, 0) == -1);
+    assert(history_queue_due_at(&queue) == 15000100);
     now = 15000100;
     assert(history_queue_dispatch(&queue, now, 0) == 0);
     history_queue_finish(&queue, 0, HISTORY_RECORDED, now);
@@ -869,6 +873,7 @@ static void history_fairness_tests(void)
     history_queue_finish(&queue, 0, HISTORY_RECORDED, now); /* An ACK alone isn't reauthorization. */
     assert(queue.auth_blocked && history_queue_dispatch(&queue, now + 90000000, 0) == -1);
     history_queue_reauthorize(&queue);
+    assert(history_queue_due_at(&queue) == now + 1000000);
     assert(!queue.auth_blocked && history_queue_dispatch(&queue, now + 1000000, 0) == 0);
 }
 

@@ -1201,6 +1201,8 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
             generation != power_state_network_generation() || (network_ready && !power_state_network_current(generation))) continue;
         render(&view, profile, version, items, count, *selected, page, source);
         unsigned int pressed = 0, idle_frames = 0;
+        /* Only a failed thread start can change the queue inside this input loop. */
+        uint64_t history_due = history_queue_due_at(&history.queue);
         while (!pressed && !power_state_exit_requested()) {
             power_state_poll_wake(wifi.thread < 0);
             if (generation != power_state_network_generation() ||
@@ -1234,13 +1236,15 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                 if ((history_rebind_due(&history, profile) || (history.profile > 0 && (history.dirty || !history.loaded))) &&
                     now >= history_retry_at) break;
                 /* Poll input first, then yield the idle worker to the outbox. */
-                if (network_ready && !power_state_exit_requested() && !power_state_network_changed() &&
+                if (now >= history_due && network_ready && !power_state_exit_requested() && !power_state_network_changed() &&
                     !view.confirm_logout && profile->id > 0 && history.profile == profile->id && history.loaded) {
                     int index = history_queue_dispatch(&history.queue, now, foreground_details_request(&view, profile));
                     if (index >= 0) {
                         fetch.history = history.queue.entries[index];
-                        if (start_fetch(FETCH_HISTORY, &view, profile, HISTORY, index, actions, token))
+                        if (start_fetch(FETCH_HISTORY, &view, profile, HISTORY, index, actions, token)) {
                             history_queue_finish(&history.queue, index, HISTORY_RETRY, now);
+                            history_due = history_queue_due_at(&history.queue);
+                        }
                     }
                 }
             }

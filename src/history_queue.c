@@ -48,6 +48,19 @@ int history_queue_ready(const HistoryQueue *queue, uint64_t now)
     return -1;
 }
 
+/* Valid until the catalog owner mutates the queue. The worker uses a copy. */
+uint64_t history_queue_due_at(const HistoryQueue *queue)
+{
+    uint64_t earliest = UINT64_MAX;
+    if (queue->auth_blocked) return earliest;
+    for (int i = 0; i < queue->count; ++i) {
+        uint64_t retry = queue->entries[i].retry_at;
+        if (retry <= queue->next_dispatch) return queue->next_dispatch;
+        if (retry < earliest) earliest = retry;
+    }
+    return earliest;
+}
+
 int history_queue_dispatch(const HistoryQueue *queue, uint64_t now, int foreground_pending)
 {
     return foreground_pending || now < queue->next_dispatch ? -1 : history_queue_ready(queue, now);
