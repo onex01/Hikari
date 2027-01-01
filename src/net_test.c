@@ -577,7 +577,8 @@ static HistoryResult record_history(const char *token, int release, int source, 
     char route[96];
     snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
     int http_status, code = -1;
-    cJSON *root = authenticated_request_status("Record history", route, token, "", 1, API_FORM, &http_status);
+    /* This mutation uses GET in Anixart. API_FORM disables stale-read replay. */
+    cJSON *root = authenticated_request_status("Record history", route, token, NULL, 1, API_FORM, &http_status);
     int parsed = api_code(root, &code);
     cJSON_Delete(root);
     if (!parsed) hikari_log("Record history: API code %d", code);
