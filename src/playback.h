@@ -9,7 +9,7 @@ enum VideoPlayer { PLAYER_NATIVE, PLAYER_COUNT };
 enum VideoResult { VIDEO_OK, VIDEO_SOURCE_ERROR, VIDEO_PLAYER_MISSING, VIDEO_LAUNCH_ERROR,
                    VIDEO_HUB_REQUIRED, VIDEO_HUB_ERROR, VIDEO_PROVIDER_PAGE };
 
-typedef struct { int id; char name[96]; unsigned seconds; int watched; } VideoChoice;
+typedef struct { int id; char name[96]; unsigned seconds; int watched, remote_watched; } VideoChoice;
 typedef struct {
     enum VideoLevel level;
     int release, dub, source, episode, selected, count;

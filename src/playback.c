@@ -113,7 +113,8 @@ int playback_progress(const char *executable, Playback *video, int profile)
     for (int i = 0; i < video->count; ++i) {
         VideoChoice *choice = &video->choices[i];
         char path[PROGRESS_PATH];
-        if (profile <= 0) { choice->seconds = 0; choice->watched = 0; continue; }
+        if (profile <= 0) { choice->seconds = 0; choice->watched = choice->remote_watched = 0; continue; }
+        if (choice->remote_watched) choice->watched = choice->remote_watched == 1;
         if (episode_path(executable, video->release, profile, choice->id, path)) return -1;
         Progress record = {0};
         int rc = read_progress_slots(path, &record);
@@ -123,7 +124,7 @@ int playback_progress(const char *executable, Playback *video, int profile)
             continue;
         }
         choice->seconds = record.seconds;
-        choice->watched = record.watched;
+        if (!choice->remote_watched) choice->watched = record.watched;
     }
     return status;
 }
@@ -158,7 +159,7 @@ static int save_progress(const char *executable, int release, int profile, int e
     if (found < 0) return -1;
     if (!found && read_legacy_progress(path, &current)) return -1;
     unsigned int seconds = toggle ? current.seconds : value->seconds > 86400 ? 86400 : value->seconds;
-    int watched = toggle ? !current.watched : current.watched || value->watched;
+    int watched = toggle == 2 ? value->watched : toggle ? !current.watched : current.watched || value->watched;
     /* Readable isn't durable. Confirm the latest slot before touching its
        predecessor, including after a failed toggle with different contents. */
     if (found && confirm_progress_slot(path, current.serial)) return -1;
@@ -187,8 +188,8 @@ int playback_toggle(const char *executable, Playback *video, int profile)
 {
     if (video->selected < 0 || video->selected >= video->count) return -1;
     VideoChoice *choice = &video->choices[video->selected];
-    Progress value = {0};
-    if (save_progress(executable, video->release, profile, choice->id, &value, 1)) return -1;
+    Progress value = { .watched = !choice->watched };
+    if (save_progress(executable, video->release, profile, choice->id, &value, choice->remote_watched ? 2 : 1)) return -1;
     choice->seconds = value.seconds;
     choice->watched = value.watched;
     return 0;

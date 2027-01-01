@@ -488,6 +488,10 @@ static int video_choices(const char *token, Playback *video)
             const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
             VideoChoice *choice = &video->choices[count++];
             *choice = (VideoChoice){ .id = id->valueint };
+            if (video->level == VIDEO_EPISODE) {
+                choice->remote_watched = api_episode_watched(item);
+                choice->watched = choice->remote_watched == 1;
+            }
             if (cJSON_IsString(name) && *name->valuestring) utf8_copy(choice->name, sizeof(choice->name), name->valuestring);
             else snprintf(choice->name, sizeof(choice->name), "#%d", choice->id);
             if (count == VIDEO_CHOICES) break;
@@ -495,6 +499,21 @@ static int video_choices(const char *token, Playback *video)
     }
     cJSON_Delete(root);
     return count;
+}
+
+static int episode_watch(const char *token, const Playback *video, int watched)
+{
+    if (active_profile_id <= 0 || video->selected < 0 || video->selected >= video->count ||
+        video->level != VIDEO_EPISODE || (watched != 0 && watched != 1)) return -1;
+    char route[96];
+    snprintf(route, sizeof(route), "/episode/%s/%d/%d/%d", watched ? "watch" : "unwatch",
+             video->release, video->source, video->choices[video->selected].id);
+    int http_status, code;
+    cJSON *root = authenticated_request_status("Episode watched", route, token, NULL, 1, API_FORM, &http_status);
+    int denied = auth_denied(root, http_status);
+    int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
+    cJSON_Delete(root);
+    return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
 static int video_url(const char *token, const Playback *video, char url[VIDEO_URL_SIZE])
@@ -663,7 +682,7 @@ int main(int argc, char *argv[])
                 .comments = load_comments, .bookmark = change_bookmark,
                 .profile = fetch_profile, .bind_profile = bind_profile, .video_choices = video_choices,
                 .video_url = video_url, .video_launch = launch_video, .restore_wifi = restore_wifi,
-                .record_history = record_history
+                .record_history = record_history, .episode_watch = episode_watch
             };
             if (artwork_start(executable) != 0) hikari_log("Artwork worker unavailable");
             ui_status = catalog_ui_run(&catalog, &profile, HIKARI_VERSION, log_status, token, &settings, &actions);

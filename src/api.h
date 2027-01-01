@@ -53,6 +53,8 @@ typedef enum { PROFILE_CONFIRMED, PROFILE_UNAVAILABLE, PROFILE_REJECTED, PROFILE
 ProfileVerification api_own_profile(const cJSON *root, int expected_id, Profile *profile);
 int api_profile_invalidates(int active_id, int requested_id, ProfileVerification result);
 int api_profile_search_id(const cJSON *root, const char *login);
+/* 0 means unknown, 1 watched, 2 explicitly unwatched. */
+int api_episode_watched(const cJSON *episode);
 int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_next, int *total);
 int api_release_details(const cJSON *root, int expected_id, ReleaseDetails *details);
 int api_release_comment(const cJSON *root, size_t index, ReleaseComment *comment);

@@ -302,8 +302,10 @@ static void release_fields(const cJSON *item, Release *release)
 
 static void add_releases(const cJSON *array, Catalog *catalog, unsigned int section)
 {
-        const cJSON *item;
-        cJSON_ArrayForEach(item, array) {
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, array) {
+            const cJSON *nested = cJSON_GetObjectItemCaseSensitive(entry, "release");
+            const cJSON *item = cJSON_IsObject(nested) ? nested : entry;
             const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
             if (!cJSON_IsObject(item) || !cJSON_IsNumber(id) ||
                 !(id->valuedouble > 0 && id->valuedouble <= INT_MAX) ||
@@ -382,7 +384,15 @@ int api_catalog_page(const cJSON *root, Catalog *catalog, int page, int *has_nex
     else if (count_items > 0 && *total >= 0)
         *has_next = (long long)(page + 1LL) * count_items < *total;
     else if (count_items > 0) *has_next = 1;
+    const cJSON *last = cJSON_GetObjectItemCaseSensitive(root, "last");
+    if (cJSON_IsBool(last)) *has_next = count_items > 0 && !cJSON_IsTrue(last);
     return 0;
+}
+
+int api_episode_watched(const cJSON *episode)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(episode, "is_watched");
+    return cJSON_IsBool(value) ? cJSON_IsTrue(value) ? 1 : 2 : 0;
 }
 
 int api_profile(const cJSON *root, Profile *profile)

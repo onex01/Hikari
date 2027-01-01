@@ -19,6 +19,7 @@ typedef struct {
     ProfileVerification (*profile)(const char *token, int id, Profile *result);
     void (*bind_profile)(int confirmed_id);
     int (*video_choices)(const char *token, Playback *video);
+    int (*episode_watch)(const char *token, const Playback *video, int watched);
     int (*video_url)(const char *token, const Playback *video, char url[VIDEO_URL_SIZE]);
     int (*video_launch)(const char *url, const Playback *video, PlaybackStarted started, void *context,
                         PlaybackResult *played);
