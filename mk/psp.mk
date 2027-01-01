@@ -10,7 +10,9 @@ FFMPEG := ../../build/ffmpeg/ffmpeg-6.1.2
 INCDIR := $(FFMPEG) $(SOURCE_ROOT) $(SOURCE_ROOT)/net
 
 BUILD_PRX := 1
-PSP_LARGE_MEMORY := 0
+# Follow the SDK mode for expanded user RAM on supported CFW hardware.
+# Mode 2 keeps the firmware policy for PSP-1000 instead of requiring extra RAM.
+PSP_LARGE_MEMORY := 2
 HIKARI_VERSION := $(strip $(file < ../../VERSION))
 CFLAGS := -std=gnu11 -O2 -Wall -Wextra -MMD -MP -DHIKARI_VERSION='"$(HIKARI_VERSION)"'
 MEDIA_CERTS := ../../assets/certs/gts-root-r4.pem ../../assets/certs/globalsign-root-ca.pem
