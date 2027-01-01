@@ -147,16 +147,20 @@ class KodikTests(unittest.TestCase):
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
                 blocked, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+                slots = threading.BoundedSemaphore(1)
 
                 def open_request(*args, **kwargs):
                     blocked.set()
                     release.wait()
                     return Response(PAGE)
 
-                with patch.object(home_hub, "build_opener") as opener:
+                with (patch.object(home_hub, "build_opener") as opener,
+                      patch.object(home_hub, "KODIK_REQUEST_SLOTS", slots),
+                      patch.object(home_hub.time, "monotonic", return_value=100.0) as clock):
                     opener.return_value.open.side_effect = open_request
-                    deadline = time.monotonic() + (30 if cancel else 0.25)
-                    resolver = home_hub.KodikResolver(cancelled.is_set, deadline)
+                    # Keep the budget frozen through trust-store setup and thread
+                    # scheduling. Expire it only after the request is blocked.
+                    resolver = home_hub.KodikResolver(cancelled.is_set, 130.0)
                     results = []
 
                     def resolve():
@@ -169,15 +173,28 @@ class KodikTests(unittest.TestCase):
                     worker.start()
                     try:
                         self.assertTrue(blocked.wait(2))
+                        self.assertTrue(worker.is_alive())
+                        self.assertEqual(results, [])
+                        self.assertFalse(release.is_set())
                         if cancel:
                             cancelled.set()
+                        else:
+                            clock.return_value = 131.0
                         worker.join(2)
                         self.assertFalse(worker.is_alive())
                         self.assertEqual(results, ["cancelled" if cancel else "startup time limit exceeded"])
+                        self.assertFalse(release.is_set(), "caller must return while I/O is still blocked")
                         opener.return_value.open.assert_called_once()
                     finally:
                         release.set()
-                        worker.join()
+                        worker.join(2)
+                        # Fetch is a separate daemon thread. Wait until its I/O
+                        # has ended and its slot is returned before restoring mocks.
+                        finished = slots.acquire(timeout=2)
+                        if finished:
+                            slots.release()
+                    self.assertFalse(worker.is_alive())
+                    self.assertTrue(finished, "request thread did not release its slot")
 
     def test_encoder_size_check_is_rate_limited_but_final_size_is_exact(self):
         job = home_hub.Job(SOURCE, state="pending")
