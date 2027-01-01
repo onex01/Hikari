@@ -206,7 +206,10 @@ static void rectangle(short x, short y, short w, short h, unsigned int color)
 
 static void init_display(View *view)
 {
-    sceGuInit();
+    diagnostics_trace(TRACE_MAIN, 0x103, 0);
+    int gu_status = sceGuInit();
+    diagnostics_trace(TRACE_MAIN, 0x104, gu_status);
+    diagnostics_trace(TRACE_MAIN, 0x105, 0);
     sceGuStart(GU_DIRECT, display_list);
     sceGuDrawBuffer(GU_PSM_8888, (void *)FRAME_BYTES, STRIDE);
     sceGuDispBuffer(WIDTH, HEIGHT, NULL, STRIDE);
@@ -217,7 +220,10 @@ static void init_display(View *view)
     sceGuDisable(GU_TEXTURE_2D);
     sceGuDisable(GU_DEPTH_TEST);
     sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    diagnostics_trace(TRACE_MAIN, 0x106, 0);
+    diagnostics_trace(TRACE_MAIN, 0x107, 0);
+    int sync_status = sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    diagnostics_trace(TRACE_MAIN, 0x108, sync_status);
     view->offset = FRAME_BYTES;
     view->displayed = 0;
 }
@@ -230,13 +236,17 @@ static const char *title(const View *view, const Release *release)
 
 static void present(View *view)
 {
-    sceDisplayWaitVblankStart();
+    diagnostics_trace(TRACE_MAIN, 0x109, 0);
+    int vblank_status = sceDisplayWaitVblankStart();
+    diagnostics_trace(TRACE_MAIN, 0x110, vblank_status);
     view->offset = (int)(uintptr_t)sceGuSwapBuffers();
+    diagnostics_trace(TRACE_MAIN, 0x111, view->offset);
     if (!view->displayed) {
         sceGuDisplay(GU_TRUE);
         view->displayed = 1;
     }
-    sceDisplayWaitVblankStart();
+    int final_vblank = sceDisplayWaitVblankStart();
+    diagnostics_trace(TRACE_MAIN, 0x112, final_vblank);
 }
 
 int startup_screen(const Settings *settings, const char *ru, const char *en, int prompt,
@@ -1071,7 +1081,10 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
         }
         if (checkpoint.played.frames && (uint64_t)sceKernelGetSystemTimeWide() >= progress_retry_at) {
             unsigned int position = checkpoint.played.position;
-            if (playback_flush_checkpoint(settings->executable, &checkpoint)) {
+            diagnostics_trace(TRACE_MAIN, 0x120, 0);
+            int checkpoint_status = playback_flush_checkpoint(settings->executable, &checkpoint);
+            diagnostics_trace(TRACE_MAIN, 0x121, checkpoint_status);
+            if (checkpoint_status) {
                 if (!view.progress_warning) hikari_log("Playback: final position write failed, retrying");
                 view.progress_warning = 1;
                 progress_retry_at = sceKernelGetSystemTimeWide() + 2000000;
@@ -1093,9 +1106,12 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
             }
             if (display_initialized) {
                 hikari_log("Catalog: rebuilding display");
+                diagnostics_trace(TRACE_MAIN, 0x101, 0);
                 sceGuTerm();
+                diagnostics_trace(TRACE_MAIN, 0x102, 0);
             }
             init_display(&view);
+            diagnostics_trace(TRACE_MAIN, 0x113, 0);
             display_initialized = 1;
             previous = 0xffffffffu;
             reset_display = 0;

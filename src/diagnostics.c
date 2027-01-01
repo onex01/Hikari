@@ -5,6 +5,16 @@
 
 enum { HEAP_BYTES = 12 * 1024 * 1024 };
 static atomic_uint peak;
+volatile uint32_t hikari_sleep_trace[TRACE_LANES][4] __attribute__((aligned(64)));
+
+void diagnostics_trace(unsigned lane, unsigned step, int result)
+{
+    if (lane >= TRACE_LANES) return;
+    hikari_sleep_trace[lane][1] = (uint32_t)result;
+    ++hikari_sleep_trace[lane][2];
+    atomic_signal_fence(memory_order_release);
+    hikari_sleep_trace[lane][0] = step;
+}
 
 HeapStats diagnostics_heap(int reset_peak)
 {

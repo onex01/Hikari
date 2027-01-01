@@ -40,6 +40,8 @@ typedef struct {
     unsigned pending;
     uint64_t bytes_received;
     uint64_t decode_us, audio_us, convert_us, display_us;
+    uint64_t audio_diag_at;
+    unsigned late_max_us, late_over_20ms;
     atomic_uint read, written;
     atomic_int stop, done;
     SceUID worker;
@@ -326,6 +328,9 @@ static int show(Player *p, int count)
             continue;
         }
         uint64_t before = now();
+        unsigned late = before > p->clock + time ? (unsigned)(before - p->clock - time) : 0;
+        if (late > p->late_max_us) p->late_max_us = late;
+        if (late > 20000) ++p->late_over_20ms;
         if (decoder_picture(p->codec) < 0) {
             if (!p->result->frames) p->needs_hub = 1;
             return -1;
@@ -349,6 +354,23 @@ static int show(Player *p, int count)
             hikari_log("Video frames=%u audio=%u time=%u ms elapsed=%u ms heap=%u peak=%u ring=%u",
                        p->result->frames, p->result->audio_frames, p->position, (unsigned)((now() - p->started) / 1000),
                        (unsigned)heap.used, (unsigned)heap.peak, atomic_load(&p->peak));
+        }
+        uint64_t measured_at = now();
+        if (measured_at >= p->audio_diag_at && !power_state_video_interrupted()) {
+            AudioDiagnostics stats;
+            decoder_audio_diagnostics(p->codec, &stats);
+            if (stats.calls) {
+                hikari_log("Audio timing: blocks=%u decode_us=%llu max=%u output_us=%llu max=%u gap_max=%u gap50=%u",
+                           stats.calls, (unsigned long long)stats.decode_us, stats.decode_max_us,
+                           (unsigned long long)stats.output_us, stats.output_max_us,
+                           stats.submit_gap_max_us, stats.gaps_over_50ms);
+                hikari_log("Audio queue: rest=%u..%u observations=%u empty=%u errors=%u compressed=%u ring=%u late_max_us=%u late20=%u",
+                           stats.rest_min, stats.rest_max, stats.rest_observations, stats.empty_observations,
+                           stats.rest_errors, (unsigned)p->queued, atomic_load(&p->written) - atomic_load(&p->read),
+                           p->late_max_us, p->late_over_20ms);
+            }
+            p->audio_diag_at = measured_at + 5000000;
+            p->late_max_us = p->late_over_20ms = 0;
         }
     }
     return 0;
@@ -453,9 +475,13 @@ static int run_hls(Player *p)
         atomic_store(&p->read, read + n);
     }
     atomic_store(&p->stop, 1);
+    diagnostics_trace(TRACE_STREAM, 0x401, atomic_load(&p->done));
     if (!atomic_load(&p->done)) https_media_cancel(p->net);
-    sceKernelWaitThreadEnd(p->worker, NULL);
-    sceKernelDeleteThread(p->worker);
+    diagnostics_trace(TRACE_STREAM, 0x402, p->worker);
+    int joined = sceKernelWaitThreadEnd(p->worker, NULL);
+    diagnostics_trace(TRACE_STREAM, 0x403, joined);
+    int deleted = sceKernelDeleteThread(p->worker);
+    diagnostics_trace(TRACE_STREAM, 0x404, deleted);
     return rc;
 }
 
@@ -702,6 +728,8 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
             hikari_log("HLS buffer: %u KiB; playback starts as data arrives", p->buffer_size / 1024);
         }
         p->started = now();
+        p->audio_diag_at = p->started + 5000000;
+        p->late_max_us = p->late_over_20ms = 0;
         rc = mp4 ? run_mp4(p, url) : run_hls(p);
         if (!rc) {
             int count;
@@ -746,7 +774,9 @@ done:
                    rc, result->frames, result->audio_frames, result->position, atomic_load(&p->peak), p->buffer_size,
                    (unsigned)diagnostics_heap(0).peak, (unsigned)sceKernelTotalFreeMemSize(), scePowerGetCpuClockFrequencyInt());
     }
+    diagnostics_trace(TRACE_VIDEO, 0x220, 0);
     https_media_destroy(p->net);
+    diagnostics_trace(TRACE_VIDEO, 0x221, 0);
     if (p->playlist.body) free(p->playlist.body - 8);
     free(p->frame.packet);
     free(p->buffer);
@@ -754,5 +784,6 @@ done:
     free(p->audio);
     free(p->video);
     free(p);
+    diagnostics_trace(TRACE_VIDEO, 0x222, 0);
     return rc;
 }

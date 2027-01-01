@@ -2,6 +2,7 @@
 #include "psp_net.h"
 #include "log.h"
 #include "power_state.h"
+#include "diagnostics.h"
 
 #include <errno.h>
 #include <string.h>
@@ -144,13 +145,27 @@ unload_common:
 
 void psp_net_stop(void)
 {
-    sceNetResolverTerm();
-    sceNetApctlDisconnect();
-    sceNetApctlTerm();
-    sceNetInetTerm();
-    sceNetTerm();
-    sceUtilityUnloadNetModule(PSP_NET_MODULE_INET);
-    sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+    diagnostics_trace(TRACE_WIFI, 0x310, 0);
+    int rc = sceNetResolverTerm();
+    diagnostics_trace(TRACE_WIFI, 0x311, rc);
+    diagnostics_trace(TRACE_WIFI, 0x312, 0);
+    rc = sceNetApctlDisconnect();
+    diagnostics_trace(TRACE_WIFI, 0x313, rc);
+    diagnostics_trace(TRACE_WIFI, 0x314, 0);
+    rc = sceNetApctlTerm();
+    diagnostics_trace(TRACE_WIFI, 0x315, rc);
+    diagnostics_trace(TRACE_WIFI, 0x316, 0);
+    rc = sceNetInetTerm();
+    diagnostics_trace(TRACE_WIFI, 0x317, rc);
+    diagnostics_trace(TRACE_WIFI, 0x318, 0);
+    rc = sceNetTerm();
+    diagnostics_trace(TRACE_WIFI, 0x319, rc);
+    diagnostics_trace(TRACE_WIFI, 0x31a, 0);
+    rc = sceUtilityUnloadNetModule(PSP_NET_MODULE_INET);
+    diagnostics_trace(TRACE_WIFI, 0x31b, rc);
+    diagnostics_trace(TRACE_WIFI, 0x31c, 0);
+    rc = sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+    diagnostics_trace(TRACE_WIFI, 0x31d, rc);
 }
 
 int psp_net_resolve(const char *host, struct in_addr *address)

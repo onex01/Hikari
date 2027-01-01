@@ -50,6 +50,8 @@ struct Decoder {
     short output[2][3328] __attribute__((aligned(64)));
     short audio_tail[128];
     unsigned output_index, output_samples, sample_credit, tail_samples;
+    AudioDiagnostics audio_stats;
+    uint64_t audio_submit_at;
     void *audio_memory;
 };
 
@@ -91,23 +93,49 @@ fail:
 void decoder_destroy(Decoder *d)
 {
     if (!d) return;
+    diagnostics_trace(TRACE_VIDEO, 0x201, 0);
     if (d->frames || d->software) {
         /* GE was already synchronized by decoder_present; only the swap is
            pending, and its source is VRAM, not any of the decoder allocations. */
-        if (!power_state_video_interrupted() && d->swap_vcount == sceDisplayGetVcount())
+        if (!power_state_video_interrupted() && d->swap_vcount == sceDisplayGetVcount()) {
+            diagnostics_trace(TRACE_VIDEO, 0x202, 0);
             sceDisplayWaitVblankStart();
+            diagnostics_trace(TRACE_VIDEO, 0x203, 0);
+        }
+        diagnostics_trace(TRACE_VIDEO, 0x204, 0);
         guSwapBuffersBehaviour(PSP_DISPLAY_SETBUF_IMMEDIATE);
+        diagnostics_trace(TRACE_VIDEO, 0x205, 0);
     }
-    if (d->channel >= 0) sceAudioChRelease(d->channel);
+    if (d->channel >= 0) {
+        diagnostics_trace(TRACE_VIDEO, 0x206, d->channel);
+        int rc = sceAudioChRelease(d->channel);
+        diagnostics_trace(TRACE_VIDEO, 0x207, rc);
+    }
+    diagnostics_trace(TRACE_VIDEO, 0x208, 0);
     software_close(d->software);
-    if (d->created) sceMpegDelete(&d->mpeg);
-    if (d->initialized) sceMpegFinish();
-    if (d->block >= 0) sceKernelFreePartitionMemory(d->block);
+    diagnostics_trace(TRACE_VIDEO, 0x209, 0);
+    if (d->created) {
+        diagnostics_trace(TRACE_VIDEO, 0x20a, 0);
+        sceMpegDelete(&d->mpeg);
+        diagnostics_trace(TRACE_VIDEO, 0x20b, 0);
+    }
+    if (d->initialized) {
+        diagnostics_trace(TRACE_VIDEO, 0x20c, 0);
+        sceMpegFinish();
+        diagnostics_trace(TRACE_VIDEO, 0x20d, 0);
+    }
+    if (d->block >= 0) {
+        diagnostics_trace(TRACE_VIDEO, 0x20e, d->block);
+        int rc = sceKernelFreePartitionMemory(d->block);
+        diagnostics_trace(TRACE_VIDEO, 0x20f, rc);
+    }
+    diagnostics_trace(TRACE_VIDEO, 0x210, 0);
     free(d->audio_memory);
     free(d->surface);
     free(d->workspace);
     free(d->au);
     free(d);
+    diagnostics_trace(TRACE_VIDEO, 0x211, 0);
 }
 
 static int open_video(Decoder *d, AvcFrame *f)
@@ -351,7 +379,11 @@ int decoder_audio(Decoder *d, const unsigned char *data, size_t size, int rate, 
     sceKernelDcacheWritebackRange(d->input, size);
     sceKernelDcacheWritebackInvalidateRange(d->pcm, sizeof(d->pcm));
     sceKernelDcacheWritebackInvalidateRange(a, sizeof(d->audio));
+    uint64_t before = sceKernelGetSystemTimeWide();
     int rc = sceAudiocodecDecode(a, codec);
+    unsigned elapsed = (unsigned)(sceKernelGetSystemTimeWide() - before);
+    d->audio_stats.decode_us += elapsed;
+    if (elapsed > d->audio_stats.decode_max_us) d->audio_stats.decode_max_us = elapsed;
     if (rc < 0) { hikari_log("Audio error: %08X", rc); return -1; }
     short *pcm = d->output[d->output_index];
     unsigned count = d->tail_samples;
@@ -380,9 +412,36 @@ int decoder_audio(Decoder *d, const unsigned char *data, size_t size, int rate, 
         d->output_samples = output_samples;
     }
     sceKernelDcacheWritebackRange(pcm, output_samples * 4);
+    /* One observation per submitted block. Never poll this value to pace audio. */
+    int remaining = sceAudioGetChannelRestLen(d->channel);
+    AudioDiagnostics *stats = &d->audio_stats;
+    if (remaining < 0) ++stats->rest_errors;
+    else {
+        if (!stats->rest_observations || (unsigned)remaining < stats->rest_min) stats->rest_min = remaining;
+        if ((unsigned)remaining > stats->rest_max) stats->rest_max = remaining;
+        ++stats->rest_observations;
+        if (!remaining && d->audio_submit_at) ++stats->empty_observations;
+    }
+    before = sceKernelGetSystemTimeWide();
+    if (d->audio_submit_at) {
+        unsigned gap = (unsigned)(before - d->audio_submit_at);
+        if (gap > stats->submit_gap_max_us) stats->submit_gap_max_us = gap;
+        if (gap > 50000) ++stats->gaps_over_50ms;
+    }
+    d->audio_submit_at = before;
     /* Let the firmware wait for a free output slot; polling the rest length can stall. */
     rc = sceAudioOutputBlocking(d->channel, 0x8000, pcm);
+    elapsed = (unsigned)(sceKernelGetSystemTimeWide() - before);
+    stats->output_us += elapsed;
+    if (elapsed > stats->output_max_us) stats->output_max_us = elapsed;
+    ++stats->calls;
     if (rc < 0) { hikari_log("Audio output: %08X", rc); return -1; }
     d->output_index ^= 1;
     return 0;
+}
+
+void decoder_audio_diagnostics(Decoder *d, AudioDiagnostics *stats)
+{
+    *stats = d->audio_stats;
+    memset(&d->audio_stats, 0, sizeof(d->audio_stats));
 }

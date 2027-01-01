@@ -564,7 +564,10 @@ static int launch_video(const char *url, const Playback *video, PlaybackStarted 
                video->release, video->episode, video->source, video->player,
                (unsigned)diagnostics_heap(0).used, (unsigned)sceKernelTotalFreeMemSize());
     int result = playback_launch_native(settings.executable, url, video, started, context, played);
+    diagnostics_trace(TRACE_VIDEO, 0x230, result);
+    diagnostics_trace(TRACE_VIDEO, 0x231, 0);
     power_state_end_video();
+    diagnostics_trace(TRACE_VIDEO, 0x232, 0);
     return result;
 }
 
@@ -596,12 +599,18 @@ static HistoryResult record_history(const char *token, int release, int source, 
 
 static int restore_wifi(void)
 {
+    diagnostics_trace(TRACE_WIFI, 0x301, 0);
     report("Wi-Fi restore: restarting network");
+    diagnostics_trace(TRACE_WIFI, 0x302, 0);
     https_api_close();
+    diagnostics_trace(TRACE_WIFI, 0x303, 0);
     if (wifi_active) psp_net_stop();
+    diagnostics_trace(TRACE_WIFI, 0x304, 0);
     const char *stage;
     int selected_profile;
+    diagnostics_trace(TRACE_WIFI, 0x305, wifi_profile);
     int rc = psp_net_start(wifi_profile, &selected_profile, &stage);
+    diagnostics_trace(TRACE_WIFI, 0x306, rc);
     wifi_active = rc >= 0;
     if (selected_profile) wifi_profile = selected_profile;
     if (rc < 0) report("Wi-Fi restore: %s: 0x%08X", stage, (unsigned)rc);
@@ -669,6 +678,8 @@ int main(int argc, char *argv[])
     }
 
     report("Hikari " HIKARI_VERSION " - Login and catalog");
+    hikari_log("Sleep trace: %p (%u bytes)", (void *)hikari_sleep_trace,
+               (unsigned)sizeof(hikari_sleep_trace));
     if (log_status != 0)
         report("Could not open hikari.log: 0x%08X", (unsigned int)log_status);
     hikari_log_sync();
