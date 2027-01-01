@@ -488,6 +488,43 @@ static void render_details(View *view, const Release *summary, const Profile *pr
     }
 }
 
+static void render_account(const View *view, const Profile *profile)
+{
+    char label[128];
+    ui_font_text(26, 100, 420, 1, white, profile->login[0] ? profile->login : TR("Мой профиль", "My profile"));
+    if (profile->id <= 0) {
+        ui_font_text(26, 130, 420, 0, accent, TR("Профиль ещё не подтверждён", "Profile not verified yet"));
+        ui_font_wrap(26, 155, 420, 2, muted,
+            TR("Введите ID своего профиля Anixart. Проверим, что он принадлежит текущему сеансу.",
+               "Enter your Anixart profile ID. We will verify it belongs to the current session."));
+        if (view->notice < 0) ui_font_text(26, 197, 420, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
+        ui_font_text(26, 214, 420, 0, white, TR("SELECT  Проверить ID профиля", "SELECT  Verify profile ID"));
+        return;
+    }
+    snprintf(label, sizeof(label), "ID Anixart %d", profile->id);
+    ui_font_text(26, 130, 190, 0, white, label);
+    ui_font_text(225, 130, 230, 0, muted, profile->sponsor ?
+        TR("Подтверждён / Спонсор", "Verified / Sponsor") : TR("Профиль подтверждён", "Profile verified"));
+    if (profile->rating >= 0)
+        snprintf(label, sizeof(label), "%s: %d", TR("Рейтинг", "Rating"), profile->rating);
+    else label[0] = 0;
+    ui_font_text(26, 149, 190, 0, muted, label);
+    if (profile->watched >= 0) {
+        snprintf(label, sizeof(label), "%s: %d", TR("Просмотрено серий", "Episodes watched"), profile->watched);
+        ui_font_text(225, 149, 230, 0, muted, label);
+    }
+    for (int i = 0; i <= FAVORITES; ++i) {
+        int total = i == FAVORITES ? profile->favorites : profile->counts[i];
+        char value[16] = "—";
+        if (total >= 0) snprintf(value, sizeof(value), "%d", total);
+        snprintf(label, sizeof(label), "%s: %s", TR(lists[i], lists_en[i]), value);
+        ui_font_text(26 + (i % 3) * 144, 174 + (i / 3) * 19, 144, 0, muted, label);
+    }
+    ui_font_text(26, 214, 140, 0, accent, TR("X  Мои списки", "X  My lists"));
+    if (view->notice < 0) ui_font_text(174, 214, 280, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
+    else ui_font_text(174, 214, 280, 0, muted, TR("SELECT  Проверить другой ID", "SELECT  Verify another ID"));
+}
+
 static void render(View *view, const Profile *profile, const HistoryStore *history, const char *version,
                    const Release **items,
                    size_t count, size_t selected, const Page *page, const Catalog *source)
@@ -627,30 +664,10 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
             TR("Не удалось удалить сеанс", "Could not remove session") : TR("Настройки не записаны", "Could not save settings"));
         footer = TR("L/R: раздел  Вверх/вниз: выбор  X: изменить или закрыть", "L/R: tab  Up/down: select  X: change or close");
     } else if (view->tab == ACCOUNT) {
-        ui_font_text(26, 100, 420, 1, white, profile->login[0] ? profile->login : TR("Мой профиль", "My profile"));
-        if (profile->id > 0) {
-            snprintf(label, sizeof(label), "ID: %d", profile->id);
-            ui_font_text(26, 130, 420, 0, muted, label);
-        }
-        if (profile->rating >= 0)
-            snprintf(label, sizeof(label), "%s: %d%s", TR("Рейтинг", "Rating"), profile->rating, profile->sponsor ? TR("   /   Спонсор", "   /   Sponsor") : "");
-        else snprintf(label, sizeof(label), "%s", profile->sponsor ? TR("Спонсор", "Sponsor") : TR("Вход подтверждён", "Signed in"));
-        ui_font_text(26, 149, 420, 0, muted, label);
-        if (profile->watched >= 0) {
-            snprintf(label, sizeof(label), "%s: %d", TR("Просмотрено серий", "Episodes watched"), profile->watched);
-            ui_font_text(225, 149, 230, 0, muted, label);
-        }
-        for (int i = 0; i <= FAVORITES; ++i) {
-            int total = i == FAVORITES ? profile->favorites : profile->counts[i];
-            char value[16] = "—";
-            if (total >= 0) snprintf(value, sizeof(value), "%d", total);
-            snprintf(label, sizeof(label), "%s: %s", TR(lists[i], lists_en[i]), value);
-            ui_font_text(26 + (i % 3) * 144, 174 + (i / 3) * 19, 144, 0, muted, label);
-        }
-        ui_font_text(26, 214, 430, 0, accent, TR("X  Мои списки", "X  My lists"));
-        if (view->notice < 0) ui_font_text(174, 214, 280, 0, accent, TR("Не удалось подтвердить профиль", "Could not verify profile"));
-        else ui_font_text(174, 214, 280, 0, muted, TR("SELECT: ввести ID профиля", "SELECT: enter profile ID"));
-        footer = TR("L/R: раздел  X: мои списки  △: обновить статистику", "L/R: tab  X: my lists  △: refresh stats");
+        render_account(view, profile);
+        footer = profile->id > 0 ?
+            TR("L/R: раздел  X: мои списки  △: обновить статистику", "L/R: tab  X: my lists  △: refresh stats") :
+            TR("L/R раздел   SELECT проверить ID", "L/R tabs   SELECT verify ID");
     } else if (view->tab == LIBRARY && profile->id <= 0) {
         ui_font_wrap(26, 111, 421, 3, white,
             TR("Для доступа к спискам подтвердите ID: Профиль → SELECT.",

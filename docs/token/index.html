@@ -13,11 +13,11 @@
 <body>
   <main>
     <h1>Токен для Hikari</h1>
-    <h2>Вход по почте</h2>
-    <p>Почта и пароль отправляются напрямую в API Anixart по HTTPS.</p>
+    <h2>Вход по логину или почте</h2>
+    <p>Логин или почта и пароль отправляются напрямую в API Anixart по HTTPS.</p>
     <form id="sign-in">
-      <label for="email">Почта Anixart</label>
-      <input id="email" type="email" autocomplete="username" required>
+      <label for="email">Логин или почта Anixart</label>
+      <input id="email" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="password">Пароль Anixart</label>
       <input id="password" type="password" autocomplete="current-password" required>
       <button id="submit" disabled>Получить token.txt</button>
@@ -55,6 +55,7 @@
     <p>Для регистрации через Яндекс, ВКонтакте, Telegram или Google установите <a href="https://anixart-app.com/" target="_blank" rel="noopener noreferrer">официальное приложение Anixart</a>. После регистрации используйте вход с телефона выше.</p>
     <noscript>Для входа нужно включить JavaScript.</noscript>
     <p id="status" role="status"></p>
+    <p id="account" hidden></p>
     <a id="download" download="token.txt" hidden>Скачать token.txt</a>
     <p>На PSP положите файл в <code>PSP/GAME/Hikari/config/token.txt</code> рядом с <code>EBOOT.PBP</code>. Храните токен как пароль.</p>
   </main>

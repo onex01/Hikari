@@ -7,6 +7,7 @@ const email = document.querySelector("#email");
 const password = document.querySelector("#password");
 const status = document.querySelector("#status");
 const download = document.querySelector("#download");
+const account = document.querySelector("#account");
 const phoneStart = document.querySelector("#phone-start");
 const phoneSession = document.querySelector("#phone-session");
 const phoneLink = document.querySelector("#phone-link");
@@ -24,6 +25,7 @@ const verify = document.querySelector("#verify");
 const emailCode = document.querySelector("#email-code");
 const confirm = document.querySelector("#confirm");
 const registerCancel = document.querySelector("#register-cancel");
+let signInAttempt;
 let phoneAttempt;
 let registrationAttempt;
 
@@ -53,6 +55,8 @@ function clearDownload() {
     if (!download.hidden) URL.revokeObjectURL(download.href);
     download.removeAttribute("href");
     download.hidden = true;
+    account.textContent = "";
+    account.hidden = true;
 }
 
 function setBusy(busy) {
@@ -61,16 +65,29 @@ function setBusy(busy) {
 }
 
 async function offerToken(result, signal) {
+    clearDownload();
+    signal?.throwIfAborted();
     const token = result.profileToken?.token;
-    if (typeof token !== "string" || token.length < 1 || token.length > 256 || /[^\x21-\x7e]/.test(token)) {
+    const id = result.profile?.id;
+    if (result.code !== 0 || typeof token !== "string" || token.length < 1 || token.length > 256 || /[^\x21-\x7e]/.test(token)) {
         throw new Error("Anixart не вернул токен в формате Hikari.");
     }
-    const profile = await requestJson("/profile/info?" + new URLSearchParams({ token }), undefined, signal);
-    if (profile.code !== 0) throw new Error(`Anixart не подтвердил токен (код ${profile.code}).`);
-    if (signal?.aborted) return;
+    if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
+        throw new Error("Anixart не вернул ID профиля. Начните вход заново.");
+    }
+    const resultProfile = await requestJson(`/profile/${id}?` + new URLSearchParams({ token }), undefined, signal);
+    signal?.throwIfAborted();
+    if (resultProfile.code !== 0) throw new Error(`Anixart не подтвердил профиль (код ${resultProfile.code}).`);
+    if (resultProfile.is_my_profile !== true || resultProfile.profile?.id !== id) {
+        throw new Error("Anixart не подтвердил владельца профиля. Начните вход заново.");
+    }
+    const login = typeof resultProfile.profile.login === "string" && resultProfile.profile.login.trim() ?
+        resultProfile.profile.login : "Профиль Anixart";
+    account.textContent = `${login} · ID Anixart ${id}`;
+    account.hidden = false;
     download.href = URL.createObjectURL(new Blob([token, "\n"], { type: "text/plain" }));
     download.hidden = false;
-    status.textContent = "Вход подтверждён. Скачайте token.txt.";
+    status.textContent = "Вход подтверждён. Проверьте никнейм и ID аккаунта перед скачиванием token.txt.";
 }
 
 function drawQr(url) {
@@ -246,22 +263,31 @@ form.addEventListener("submit", async (event) => {
     clearDownload();
     setBusy(true);
     status.textContent = "Входим в Anixart…";
+    const controller = new AbortController();
+    signInAttempt = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
     try {
-        const pending = requestJson("/auth/signIn", { login: email.value.trim(), password: password.value });
+        const pending = requestJson("/auth/signIn", { login: email.value.trim(), password: password.value }, signal);
         password.value = "";
         const result = await pending;
-        if (result.code === 2) throw new Error("Anixart отклонил адрес почты (код 2).");
+        if (controller.signal.aborted) return;
+        signal.throwIfAborted();
+        if (result.code === 2) throw new Error("Anixart отклонил логин или почту (код 2).");
         if (result.code === 3) throw new Error("Anixart отклонил пароль (код 3).");
         if (result.code !== 0) throw new Error(`Anixart отклонил вход (код ${result.code}).`);
-        await offerToken(result);
+        await offerToken(result, signal);
     } catch (error) {
-        status.textContent = error.message;
+        if (!controller.signal.aborted) {
+            status.textContent = signal.aborted ? "Время ожидания истекло. Начните вход заново." : error.message;
+        }
     } finally {
+        signInAttempt = undefined;
         setBusy(false);
     }
 });
 
 window.addEventListener("pagehide", () => {
+    signInAttempt?.abort();
     clearRegistration();
     closePhoneSession();
     clearDownload();

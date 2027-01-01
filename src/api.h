@@ -47,6 +47,8 @@ int api_code(const cJSON *root, int *code);
 int api_http_auth_denied(int status);
 int api_response_auth_denied(int http_status, int json_code);
 int api_login_token(const cJSON *root, char token[TOKEN_CAPACITY]);
+/* Login identity is an unverified hint paired with this response's token. */
+int api_login_session(const cJSON *root, char token[TOKEN_CAPACITY], Profile *profile);
 int api_catalog(const cJSON *root, Catalog *catalog);
 int api_profile(const cJSON *root, Profile *profile);
 typedef enum { PROFILE_CONFIRMED, PROFILE_UNAVAILABLE, PROFILE_REJECTED, PROFILE_AUTH_REQUIRED } ProfileVerification;

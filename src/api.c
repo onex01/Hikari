@@ -432,6 +432,20 @@ int api_profile(const cJSON *root, Profile *profile)
     return 0;
 }
 
+int api_login_session(const cJSON *root, char token[TOKEN_CAPACITY], Profile *profile)
+{
+    *profile = (Profile){ .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
+    if (api_login_token(root, token)) return -1;
+    const cJSON *identity = cJSON_GetObjectItemCaseSensitive(root, "profile");
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(identity, "id");
+    /* profileToken.id identifies a session record, never the account. Older
+       token-only responses remain usable through the verified lookup flow. */
+    if (cJSON_IsObject(identity) && cJSON_IsNumber(id) && id->valuedouble > 0 &&
+        id->valuedouble <= INT_MAX && id->valuedouble == id->valueint)
+        api_profile(root, profile);
+    return 0;
+}
+
 ProfileVerification api_own_profile(const cJSON *root, int expected_id, Profile *profile)
 {
     int code;

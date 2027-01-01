@@ -216,16 +216,12 @@ static int load_discovery(const char *token, Catalog *catalog)
 
 static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
 {
-    Profile candidate = *profile;
+    Profile candidate = { .rating = -1, .watched = -1, .favorites = -1, .counts = {-1, -1, -1, -1, -1} };
     char login[513] = {0}, password[513] = {0};
     char encoded_login[1537] = {0}, encoded_password[1537] = {0}, form[3100] = {0};
     int rc = -1;
     report("OSK password input may be visible. Keep screen private.");
-    int input = osk_input(ui_string(&settings, "Почта Anixart", "Anixart email"), login, sizeof(login));
-    if (input == 0 && strchr(login, '@') == NULL) {
-        report("Enter your Anixart email address.");
-        goto done;
-    }
+    int input = osk_input(ui_string(&settings, "Логин или почта Anixart", "Anixart login or email"), login, sizeof(login));
     if (input == 0) input = osk_input(ui_string(&settings, "Пароль Anixart", "Anixart password"), password, sizeof(password));
     if (input != 0) {
         report(input == 1 ? "Sign-in cancelled." : "OSK failed or input is empty.");
@@ -238,7 +234,7 @@ static int sign_in(char token[TOKEN_CAPACITY], Profile *profile)
     cJSON *root = request_json("Sign in", "/auth/signIn", form, 0, API_FORM, 0, NULL);
     int code;
     if (api_code(root, &code) == 0) report("Sign in: API code %d", code);
-    rc = api_login_token(root, token);
+    rc = api_login_session(root, token, &candidate);
     cJSON_Delete(root);
 done:
     secret_clear(login, sizeof(login));
@@ -246,7 +242,13 @@ done:
     secret_clear(encoded_login, sizeof(encoded_login));
     secret_clear(encoded_password, sizeof(encoded_password));
     secret_clear(form, sizeof(form));
-    if (rc == 0) rc = check_token(token, &candidate);
+    if (rc == 0) {
+        Profile token_profile = candidate;
+        rc = check_token(token, &token_profile);
+        /* /profile/info is not required to return an ID. Preserve the account
+           from this login response until /profile/<id> confirms ownership. */
+        if (candidate.id <= 0) candidate = token_profile;
+    }
     if (rc == 0) *profile = candidate;
     if (rc) {
         https_api_close();

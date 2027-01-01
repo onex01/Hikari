@@ -263,6 +263,33 @@ static void json_tests(void)
     free(large);
 }
 
+static void login_session_tests(void)
+{
+    static const struct { const char *json; int rc, id; } cases[] = {
+        {"{\"code\":0,\"profile\":{\"id\":42,\"login\":\"own\"},\"profileToken\":{\"id\":\"999\",\"token\":\"test-token\"}}", 0, 42},
+        {"{\"code\":0,\"profileToken\":{\"id\":\"999\",\"profileId\":999,\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":0,\"profile\":{\"id\":\"42\"},\"profileToken\":{\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":0,\"profile\":{\"id\":42.5},\"profileToken\":{\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":0,\"profile\":{\"id\":0},\"profileToken\":{\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":0,\"profile\":{\"id\":-42},\"profileToken\":{\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":0,\"profile\":{\"id\":2147483648},\"profileToken\":{\"token\":\"test-token\"}}", 0, 0},
+        {"{\"code\":401,\"profile\":{\"id\":42},\"profileToken\":{\"token\":\"test-token\"}}", -1, 0},
+        {"{\"code\":0,\"profile\":{\"id\":42}}", -1, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Profile profile = { .id = 77, .login = "old", .watched = 99 };
+        char token[TOKEN_CAPACITY] = "old-token";
+        cJSON *root = parse(cases[i].json);
+        assert(api_login_session(root, token, &profile) == cases[i].rc);
+        assert(profile.id == cases[i].id && profile.watched == -1);
+        assert(!strcmp(profile.login, cases[i].id ? "own" : ""));
+        assert(!strcmp(token, cases[i].rc ? "" : "test-token"));
+        /* A login hint alone cannot satisfy the fresh ownership contract. */
+        if (profile.id) assert(api_own_profile(root, profile.id, &profile) == PROFILE_REJECTED);
+        cJSON_Delete(root);
+    }
+}
+
 static void own_profile_tests(void)
 {
     static const struct { const char *json; ProfileVerification status; } cases[] = {
@@ -1366,6 +1393,7 @@ int main(int argc, char **argv)
     deferred_shutdown_tests();
     history_store_tests();
     history_leave_tests();
+    login_session_tests();
     own_profile_tests();
     power_state_tests();
     playback_started_tests();
