@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -131,10 +132,16 @@ class KodikResolver:
                 error.close()
                 outcome = f"HTTP {error.code}"
             except URLError as error:
-                if isinstance(error.reason, ssl.SSLError):
+                if isinstance(error.reason, socket.gaierror):
+                    outcome = "DNS resolution failed"
+                elif isinstance(error.reason, ssl.SSLError):
                     outcome = "TLS error"
                 elif isinstance(error.reason, TimeoutError):
                     outcome = "timeout"
+                elif isinstance(error.reason, ConnectionError):
+                    outcome = "connection failed"
+            except socket.gaierror:
+                outcome = "DNS resolution failed"
             except (HTTPException, OSError, ValueError) as error:
                 outcome = type(error).__name__
             finally:
@@ -738,13 +745,18 @@ def record_duration(directory, line):
 def read_encoder_errors(stderr, reasons, directory=None):
     # Only report fixed categories: FFmpeg errors can include signed URLs.
     patterns = {
-        "upstream HTTP error": rb"\b(?:http error|server returned)\s+(\d{3})\b",
-        "upstream TLS error": rb"certificate|tls handshake|ssl error",
+        "upstream HTTP error": rb"\b(?:http error|server returned)\s+([1-5][0-9]{2})\b",
+        "upstream TLS error": rb"certificate|tls handshake|ssl error|error in the pull function|tls connection was non-properly terminated|\[(?:tls|https)\b[^\r\n]*(?:end of file|eof)",
         "upstream timeout": rb"timed? out|timeout error",
         "upstream DNS error": rb"resolve hostname|name or service not known|failure in name resolution",
         "upstream connection error": rb"connection reset|connection refused|network is unreachable",
-        "stream read error": rb"error (?:reading|when loading)|invalid data|input/output error|premature end",
-        "encoder setup error": rb"unknown encoder|error initializing|unrecognized option|matches no streams",
+        "stream read error": rb"error (?:reading|when loading)|invalid data|input/output error|(?:premature|unexpected) end of file|(?:error|failed)[^\r\n]{0,256}end of file|^\s*end of file\s*$",
+        "encoder setup error": rb"unknown encoder|error initializing|unrecognized option|matches no streams|error setting (?:option|value)|unable to parse option value",
+        "input open error": rb"error opening input",
+        "invalid argument": rb"\binvalid argument\b",
+        "protocol restriction": rb"protocol [^\r\n]{0,256}(?:not on whitelist|not in whitelist)|protocol not found",
+        "segment extension rejected": rb"not in allowed_segment_extensions|detected format [^\r\n]{0,256}mismatches allowed extensions",
+        "encoder interrupted": rb"\bimmediate exit (?:was )?requested\b",
     }
     for line in iter(lambda: stderr.readline(4096), b""):
         if directory is not None:

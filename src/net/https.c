@@ -42,7 +42,7 @@ typedef struct {
     int (*interrupt)(void *);
     void *interrupt_context;
     int media, peer_eof;
-    uint64_t deadline_us;
+    uint64_t deadline_us, request_deadline_us;
     mbedtls_ssl_context ssl;
 } Connection;
 
@@ -54,14 +54,30 @@ static int interrupted(Connection *connection)
     return atomic_load(&connection->cancelled);
 }
 
+static int request_timed_out(const Connection *connection)
+{
+    return connection->request_deadline_us &&
+        (uint64_t)sceKernelGetSystemTimeWide() >= connection->request_deadline_us;
+}
+
 static int interrupt_connection(void *context)
 {
-    return interrupted(context);
+    Connection *connection = context;
+    return interrupted(connection) || request_timed_out(connection);
+}
+
+static uint64_t io_deadline(const Connection *connection)
+{
+    uint64_t deadline = connection->deadline_us;
+    if (connection->request_deadline_us && connection->request_deadline_us < deadline)
+        deadline = connection->request_deadline_us;
+    return deadline;
 }
 
 static int send_data(void *context, const unsigned char *buffer, size_t length)
 {
     Connection *connection = context;
+    if (request_timed_out(connection)) return MBEDTLS_ERR_SSL_TIMEOUT;
     int rc = (int)sceNetInetSend(connection->fd, buffer, length, 0);
     if (rc > 0)
         return rc;
@@ -76,6 +92,7 @@ static int send_data(void *context, const unsigned char *buffer, size_t length)
 static int receive_data(void *context, unsigned char *buffer, size_t length)
 {
     Connection *connection = context;
+    if (request_timed_out(connection)) return MBEDTLS_ERR_SSL_TIMEOUT;
     int rc = (int)sceNetInetRecv(connection->fd, buffer, length, 0);
     if (rc >= 0)
         return rc;
@@ -96,11 +113,17 @@ static int retry_io(Connection *connection, int *result)
             *result = MBEDTLS_ERR_NET_POLL_FAILED;
             return 0;
         }
-        uint64_t until = sceKernelGetSystemTimeWide() + 100000;
-        if (until > connection->deadline_us) until = connection->deadline_us;
+        uint64_t deadline = io_deadline(connection);
+        uint64_t now = sceKernelGetSystemTimeWide();
+        if (now >= deadline) {
+            *result = MBEDTLS_ERR_SSL_TIMEOUT;
+            return 0;
+        }
+        uint64_t until = now + 100000;
+        if (until > deadline) until = deadline;
         rc = psp_net_wait(connection->fd,
                           *result == MBEDTLS_ERR_SSL_WANT_READ ? SCE_NET_INET_POLLIN : SCE_NET_INET_POLLOUT, until);
-    } while (rc == -ETIMEDOUT && (uint64_t)sceKernelGetSystemTimeWide() < connection->deadline_us);
+    } while (rc == -ETIMEDOUT && (uint64_t)sceKernelGetSystemTimeWide() < io_deadline(connection));
     if (rc == 0)
         return 1;
     *result = rc == -ETIMEDOUT ? MBEDTLS_ERR_SSL_TIMEOUT : MBEDTLS_ERR_NET_POLL_FAILED;
@@ -111,10 +134,13 @@ static int read_https(void *context, unsigned char *buffer, size_t capacity)
 {
     Connection *connection = context;
     int rc;
-    if (connection->media) connection->deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
+    /* Media transfers use an inactivity limit. Hub control requests retain
+       their total budget across connection setup, writes and partial reads. */
+    if (connection->media && !connection->request_deadline_us)
+        connection->deadline_us = sceKernelGetSystemTimeWide() + ASSET_TIMEOUT_US;
     do {
         if (interrupted(connection)) return MBEDTLS_ERR_NET_POLL_FAILED;
-        if ((uint64_t)sceKernelGetSystemTimeWide() >= connection->deadline_us)
+        if ((uint64_t)sceKernelGetSystemTimeWide() >= io_deadline(connection))
             return MBEDTLS_ERR_SSL_TIMEOUT;
         rc = mbedtls_ssl_read(&connection->ssl, buffer, capacity);
     } while (retry_io(connection, &rc));
@@ -330,6 +356,9 @@ static int write_request(Connection *connection, const char *request, size_t req
     size_t offset = 0;
     while (offset < (size_t)request_length) {
         do {
+            if (interrupted(connection)) return MBEDTLS_ERR_NET_POLL_FAILED;
+            if ((uint64_t)sceKernelGetSystemTimeWide() >= io_deadline(connection))
+                return MBEDTLS_ERR_SSL_TIMEOUT;
             rc = mbedtls_ssl_write(&connection->ssl, (const unsigned char *)request + offset,
                                    (size_t)request_length - offset);
         } while (retry_io(connection, &rc));
@@ -493,11 +522,14 @@ static int hub_post(MediaConnection *media, const char *path, const char *key, c
     char diagnostic[160], request[1024], authorization[96] = "", viewer[56] = "";
     *response = (HttpResponse){0};
     disconnect(media);
-    if (interrupted(&media->connection)) return -1;
+    int rc = -1;
+    uint64_t deadline = sceKernelGetSystemTimeWide() + timeout;
+    media->connection.request_deadline_us = deadline;
+    if (interrupted(&media->connection)) goto done;
     if (connect_tls(media, media->hub_host, timeout, diagnostic, sizeof(diagnostic))) {
         hikari_log("Home hub TLS: %s", diagnostic);
         disconnect(media);
-        return -1;
+        goto done;
     }
     if (key && *key) snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s\r\n", key);
     if (media->viewer[0]) snprintf(viewer, sizeof(viewer), "X-Hikari-Viewer: %s\r\n", media->viewer);
@@ -505,12 +537,14 @@ static int hub_post(MediaConnection *media, const char *path, const char *key, c
                      "%s%sContent-Type: text/plain\r\n"
                      "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
                      path, media->hub_host, media->public_hub ? "" : ":8443", authorization, viewer, (unsigned)strlen(body), body);
-    int io = 0, rc = -1;
-    media->connection.deadline_us = sceKernelGetSystemTimeWide() + timeout;
+    int io = 0;
+    media->connection.deadline_us = deadline;
     if (n > 0 && n < (int)sizeof(request) && !write_request(&media->connection, request, n) &&
         !http_stream_response(read_https, &media->connection, response, sink, context, limit, NULL, &io) &&
-        response->status == 200) rc = 0;
+        response->status == 200 && (uint64_t)sceKernelGetSystemTimeWide() < deadline) rc = 0;
     if (rc) hikari_log("Home hub request failed: HTTP %d", response->status);
+done:
+    media->connection.request_deadline_us = 0;
     mbedtls_platform_zeroize(request, sizeof(request));
     mbedtls_platform_zeroize(authorization, sizeof(authorization));
     return rc;

@@ -2,12 +2,13 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from tools import home_hub
@@ -108,6 +109,15 @@ class KodikTests(unittest.TestCase):
             self.assertFalse(hub.transcode_kodik(path, job))
             self.assertTrue((path / "segment00001.ts").exists())
         self.assertEqual(encoded, [FIRST])
+
+    def test_distinguishes_dns_failure_without_logging_request_details(self):
+        self.mock_http({
+            ("kodik.info", "/seria/fixture"): URLError(socket.gaierror(socket.EAI_NONAME, "fixture-secret")),
+        })
+        resolver = home_hub.KodikResolver(lambda: False, time.monotonic() + 10)
+        self.assertIsNone(resolver.text("kodik.info", "/seria/fixture?private=fixture-secret", 4096, "player page"))
+        self.assertIn("player page kodik.info: DNS resolution failed", self.log.getvalue())
+        self.assertNotIn("fixture-secret", self.log.getvalue())
 
     def test_slow_cdn_is_replaced_by_next_candidate(self):
         job = home_hub.Job(SOURCE, state="pending")
