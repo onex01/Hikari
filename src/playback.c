@@ -113,7 +113,7 @@ int playback_progress(const char *executable, Playback *video, int profile)
     for (int i = 0; i < video->count; ++i) {
         VideoChoice *choice = &video->choices[i];
         char path[PROGRESS_PATH];
-        if (profile <= 0) { choice->seconds = 0; choice->watched = choice->remote_watched = 0; continue; }
+        if (profile <= 0) { choice->seconds = 0; choice->watched = choice->remote_watched = choice->local_completed = 0; continue; }
         if (choice->remote_watched) choice->watched = choice->remote_watched == 1;
         if (episode_path(executable, video->release, profile, choice->id, path)) return -1;
         Progress record = {0};
@@ -124,6 +124,7 @@ int playback_progress(const char *executable, Playback *video, int profile)
             continue;
         }
         choice->seconds = record.seconds;
+        choice->local_completed = record.watched;
         if (!choice->remote_watched) choice->watched = record.watched;
     }
     return status;
@@ -192,6 +193,7 @@ int playback_toggle(const char *executable, Playback *video, int profile)
     if (save_progress(executable, video->release, profile, choice->id, &value, choice->remote_watched ? 2 : 1)) return -1;
     choice->seconds = value.seconds;
     choice->watched = value.watched;
+    choice->local_completed = value.watched;
     return 0;
 }
 
@@ -222,7 +224,9 @@ int playback_launch_native(const char *executable, const char *url, const Playba
     const VideoChoice *choice = &video->choices[video->selected];
     StartNotice notice = { .callback = started, .context = context };
     PlaybackResult result = {0};
-    unsigned start = choice->watched ? 0 : choice->seconds;
+    /* The API marks an episode watched on its first frame. Only a local
+       completion or explicit local mark means replay from the beginning. */
+    unsigned start = choice->local_completed ? 0 : choice->seconds;
     int rc = embed ? NATIVE_NEEDS_HUB : native_play(url, start, NULL, &result, notify_started, &notice);
     *played = result;
     int via_hub = rc == NATIVE_NEEDS_HUB;

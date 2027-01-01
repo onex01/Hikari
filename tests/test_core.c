@@ -507,7 +507,7 @@ static void catalog_disk_tests(void)
 
 static PlaybackResult direct_result, hub_result;
 static int direct_status, hub_status;
-static unsigned hub_resume;
+static unsigned hub_resume, direct_resume;
 
 int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result,
                 PlaybackStarted started, void *context)
@@ -515,6 +515,7 @@ int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackRe
     (void)url;
     *result = hub ? hub_result : direct_result;
     if (hub) hub_resume = resume;
+    else direct_resume = resume;
     if (result->frames && started) started(context);
     return hub ? hub_status : direct_status;
 }
@@ -579,6 +580,37 @@ static void playback_started_tests(void)
     hub_status = -1;
     assert(playback_launch_native(executable, url, &video, count_start, &starts, &played) == VIDEO_HUB_ERROR);
     assert(starts == 3 && !played.frames);
+}
+
+/* Anixart watched status is set at playback start and must preserve resume. */
+static void playback_resume_tests(void)
+{
+    const char *executable = "resume/EBOOT.PBP";
+    Playback video = { .release = 19, .episode = 2, .count = 1,
+                       .choices = {{ .id = 2, .remote_watched = 1 }} };
+    PlaybackCheckpoint checkpoint = {0};
+    PlaybackResult played = { .position = 79, .frames = 1 };
+    assert(!mkdir("resume", 0700));
+    assert(!playback_set_checkpoint(&checkpoint, &video, 42, &played));
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
+    assert(!playback_progress(executable, &video, 42));
+    assert(video.choices[0].watched && !video.choices[0].local_completed);
+    direct_status = 0;
+    direct_result = (PlaybackResult){0};
+    assert(playback_launch_native(executable, "https://cdn.example/video.mp4", &video,
+                                  NULL, NULL, &played) == VIDEO_OK);
+    assert(direct_resume == 79);
+
+    played = (PlaybackResult){ .position = 1400, .frames = 1, .completed = 1 };
+    assert(!playback_set_checkpoint(&checkpoint, &video, 42, &played));
+    assert(!playback_flush_checkpoint(executable, &checkpoint));
+    assert(!playback_progress(executable, &video, 42));
+    assert(video.choices[0].local_completed);
+    assert(playback_launch_native(executable, "https://cdn.example/video.mp4", &video,
+                                  NULL, NULL, &played) == VIDEO_OK);
+    assert(!direct_resume);
+    assert(!playback_toggle(executable, &video, 42));
+    assert(!video.choices[0].local_completed && !video.choices[0].watched);
 }
 
 static void playback_checkpoint_tests(void)
@@ -1312,6 +1344,7 @@ int main(int argc, char **argv)
     own_profile_tests();
     power_state_tests();
     playback_started_tests();
+    playback_resume_tests();
     playback_checkpoint_tests();
     playback_choice_tests();
     storage_sync_tests();
