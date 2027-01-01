@@ -470,7 +470,7 @@ class Hub:
         return False
 
     def transcode_media(self, directory, source, cancelled, deadline=None, allow_start=None):
-        args = ["-nostdin", "-hide_banner", "-loglevel", "info",
+        args = ["-nostdin", "-nostats", "-hide_banner", "-loglevel", "info",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
@@ -616,8 +616,8 @@ class Handler(BaseHTTPRequestHandler):
                     value = (directory / "duration-ms").read_text(encoding="ascii")
                     if re.fullmatch(r"[0-9]{1,8}", value) and 0 < int(value) <= 86400000:
                         body = file.read(128 * 1024 + 1)
-                        if len(body) <= 128 * 1024 and body.startswith(b"#EXTM3U\n"):
-                            tag = f"#EXT-X-HIKARI-DURATION:{value}\n".encode("ascii")
+                        tag = f"#EXT-X-HIKARI-DURATION:{value}\n".encode("ascii")
+                        if len(body) + len(tag) <= 128 * 1024 and body.startswith(b"#EXTM3U\n"):
                             return self.reply(200, body[:8] + tag + body[8:], "application/vnd.apple.mpegurl")
                         file.seek(0)
                 except (OSError, UnicodeError):
