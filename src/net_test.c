@@ -417,6 +417,30 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
 
+#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS
+static void profile_lists_startup_diagnostic(const char *token)
+{
+    /* Startup still owns API/JSON. Keep the overview and personal disk cache intact. */
+    if (!startup_owner || active_profile_id <= 0 || power_state_exit_requested()) return;
+    Catalog *probe = calloc(1, sizeof(*probe));
+    if (!probe) { hikari_log("Bookmarks startup diagnostic: allocation failed"); return; }
+    hikari_log("Bookmarks startup diagnostic: begin");
+    for (enum LibraryList list = WATCHING; list <= DROPPED; ++list) {
+        if (active_profile_id <= 0 || power_state_exit_requested()) break;
+        int next = 0, total = 0;
+        int rc = load_page(token, list, 0, NULL, probe, &next, &total);
+        if (rc != 0) {
+            hikari_log("Bookmarks startup diagnostic: stopped, result %d", rc);
+            break;
+        }
+    }
+    secret_clear(probe, sizeof(*probe));
+    free(probe);
+    hikari_log("Bookmarks startup diagnostic: end");
+    hikari_log_sync();
+}
+#endif
+
 static int load_details(const char *token, int id, ReleaseDetails *details)
 {
     /* Release responses include personal list status. Read it freshly instead
@@ -720,6 +744,10 @@ int main(int argc, char *argv[])
     if (!startup_network_ready()) {
         int session = run_session(executable, &catalog, token, &profile);
         while (session == 0 && !power_state_exit_requested()) {
+#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS
+            profile_lists_startup_diagnostic(token);
+            if (power_state_exit_requested()) break;
+#endif
             startup_owner = 0;
             const CatalogActions actions = {
                 .discovery = load_discovery, .page = load_page, .details = load_details,

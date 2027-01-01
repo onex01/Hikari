@@ -21,7 +21,7 @@ class ProfileListRouteTests(unittest.TestCase):
     def compile_and_run(self, diagnostics):
         source = (ROOT / "src/net_test.c").read_text()
         start = source.index("#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS")
-        end = source.index("\nstatic int load_details(", start)
+        end = source.index("\n#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS\nstatic void profile_lists_startup_diagnostic(", start)
         callback = source[start:end]
         harness = r'''
 #include <assert.h>
