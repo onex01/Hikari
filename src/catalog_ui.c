@@ -25,8 +25,8 @@
 enum { WIDTH = 480, HEIGHT = 272, STRIDE = 512, FRAME_BYTES = STRIDE * HEIGHT * 4, ROWS = 6 };
 enum { DISCOVER, LIBRARY, FIND, ACCOUNT, OPTIONS, TABS };
 enum { IDLE, LOADING, LOADED, FAILED };
-static const unsigned int background = 0xff21191c, panel = 0xff33282c,
-    highlight = 0xff4c343d, accent = 0xff5858f8, white = 0xfffaf3f5, muted = 0xffc6b8bf;
+static const unsigned int background = 0xff211a15, panel = 0xff30251d,
+    highlight = 0xff514434, accent = 0xffffbc70, white = 0xfffaf6f0, muted = 0xffc9b9a4;
 static const char *const tabs[] = { "Обзор", "Мои списки", "Поиск", "Профиль", "Настройки" };
 static const char *const tabs_en[] = { "Discover", "My lists", "Search", "Profile", "Settings" };
 static const char *const shelves[] = { "Все подборки", "Рекомендации", "Сейчас смотрят", "Обсуждают" };
@@ -37,14 +37,15 @@ static const unsigned int sections[] = { 0, DISCOVER_RECOMMENDED, DISCOVER_WATCH
 static unsigned int __attribute__((aligned(16))) display_list[4096];
 static Catalog library, search_results, more_results;
 enum { INFO, DESCRIPTION, COMMENTS, GALLERY, BOOKMARK, VIDEO, DETAIL_TABS };
-enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_HUBS, SET_DEBUG, SET_LOGOUT, SET_EXIT, OPTIONS_COUNT };
+enum { SET_LANGUAGE, SET_POSTERS, SET_SPOILERS, SET_HUBS, SET_CONTROLS, SET_DEBUG, SET_LOGOUT, SET_EXIT, OPTIONS_COUNT };
 
 typedef struct { unsigned int color; short x, y, z, padding; } Vertex;
 typedef struct { int status, page, next, total; size_t selected; } Page;
 typedef struct {
     int tab, shelf, list, details, offset, displayed, log_status, option, notice;
     int detail_tab, detail_status, bookmark, bookmark_changed, comment_count, comment_page, reveal;
-    int fullscreen, debug, video_status, confirm_logout, history_changed;
+    int fullscreen, debug, controls, video_status, confirm_logout, history_changed;
+    int episode_watch_error;
     int show_hubs, hub_selection, hub_notice, hub_mode;
     int wifi_recovering, history_warning, history_auth_warning, progress_warning, progress_read_error;
     int discovery_needs_reload;
@@ -105,6 +106,7 @@ static void reset_profile_view(View *view)
     view->library = view->search = view->more = (Page){0};
     view->details = view->fullscreen = view->history_changed = view->selected = 0;
     view->progress_read_error = 0;
+    view->episode_watch_error = 0;
     secret_clear(&view->video, sizeof(view->video));
     secret_clear(&view->release, sizeof(view->release));
     secret_clear(view->comments, sizeof(view->comments));
@@ -390,6 +392,8 @@ static void render_video(View *view, const Profile *profile, HistoryPlayback pol
                      TR("Нет доступных вариантов", "No options available"));
     } else {
         int first = video->selected / 5 * 5;
+        if (view->episode_watch_error)
+            ui_font_text(178, 97, 275, 0, accent, TR("Отметка не отправлена. □ повторить", "Mark not sent. □ retry"));
         for (int i = first; i < first + 5 && i < video->count; ++i) {
             const VideoChoice *choice = &video->choices[i];
             int y = 118 + (i - first) * 21;
@@ -490,9 +494,10 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
         return;
     }
     rectangle(0, 0, WIDTH, 57, panel);
-    rectangle(0, 56, WIDTH, 1, accent);
+    rectangle(0, 56, WIDTH, 1, highlight);
+    rectangle(14 + view->tab * 93, 54, 86, 3, accent);
     rectangle(12 + view->tab * 93, 32, 90, 21, highlight);
-    rectangle(0, 244, WIDTH, 28, panel);
+    rectangle(0, 240, WIDTH, 32, panel);
     if (view->debug || view->details || view->tab == ACCOUNT || !list_content || !count) {
         rectangle(14, 91, 452, 143, panel);
     } else {
@@ -502,6 +507,14 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
             if (i == selected) rectangle(14, y, 3, 22, accent);
         }
         if (view->settings->list_posters) rectangle(351, 88, 115, 146, panel);
+        if (count > ROWS) {
+            short track = view->settings->list_posters ? 340 : 461;
+            short thumb = (short)(146 * ROWS / count);
+            if (thumb < 10) thumb = 10;
+            short top = (short)(88 + (146 - thumb) * selected / (count - 1));
+            rectangle(track, 88, 3, 146, panel);
+            rectangle(track, top, 3, thumb, accent);
+        }
     }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
@@ -523,13 +536,30 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
         view->tab == ACCOUNT ? TR("Аккаунт Anixart", "Anixart account") : TR("Настройки", "Preferences");
     static const char *const detail_ru[] = { "О тайтле", "Описание", "Комментарии", "Скриншоты", "Добавить в список", "Смотреть" };
     static const char *const detail_en[] = { "About", "Description", "Comments", "Screenshots", "Add to list", "Watch" };
-    ui_font_text(14, 62, 330, 1, white, view->debug ? "Debug" : view->details ?
+    ui_font_text(14, 62, 300, 1, white, view->controls ? TR("Управление", "Controls") : view->debug ? "Debug" : view->details ?
                  TR(detail_ru[view->detail_tab], detail_en[view->detail_tab]) : heading);
     char label[128];
-    const char *footer = TR("L/R: раздел  Влево/вправо: подборка  X: открыть", "L/R: tab  Left/right: shelf  X: open");
-    if (view->debug) {
+    const char *footer = TR("X открыть   L/R раздел   ←/→ подборка", "X open   L/R tabs   Left/right shelf");
+    if (view->controls) {
+        const char *const ru[] = { "X  Открыть или подтвердить     O  Назад",
+            "L/R  Переключить раздел или вкладку тайтла",
+            "←/→  Подборка или список     ↑/↓  Выбор",
+            "□/△  Страницы списков и комментариев",
+            "SELECT  Обновить список или серии из Anixart",
+            "Плеер  X пауза   ←/→ 10 с   □ шкала   △ формат" };
+        const char *const en[] = { "X  Open or confirm     O  Back",
+            "L/R  Switch main tabs or release sections",
+            "Left/right  Shelf or list     Up/down  Select",
+            "□/△  List and comment pages",
+            "SELECT  Refresh lists or episodes from Anixart",
+            "Player  X pause   Left/right 10s   □ HUD   △ aspect" };
+        for (int i = 0; i < 6; ++i) ui_font_text(25, 99 + i * 21, 430, 0, i ? muted : white, TR(ru[i], en[i]));
+        ui_font_text(14, 240, 452, 0, muted, TR("O назад   START настройки", "O back   START settings"));
+        present(view);
+        return;
+    } else if (view->debug) {
         render_debug(view);
-        ui_font_text(14, 246, 452, 0, muted, TR("X: снимок в журнал  □: сброс пика heap  O: назад", "X: log snapshot  □: reset heap peak  O: back"));
+        ui_font_text(14, 240, 452, 0, muted, TR("X: снимок в журнал  □: сброс пика heap  O: назад", "X: log snapshot  □: reset heap peak  O: back"));
         present(view);
         return;
     } else if (view->details) {
@@ -543,15 +573,14 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
         if (view->detail_tab == GALLERY) footer = TR("L/R: раздел  X: полный экран  O: назад", "L/R: section  X: fullscreen  O: back");
         if (view->detail_tab == VIDEO) footer = TR("L/R: раздел  Вверх/вниз: выбор  X: далее  O: назад", "L/R: section  Up/down: select  X: next  O: back");
         if (view->detail_tab == VIDEO && view->video.level == VIDEO_EPISODE)
-            footer = TR("□: просмотрено / нет  X: плеер  O: назад", "□: toggle watched  X: player  O: back");
+            footer = TR("□ отметка Anixart   X плеер   O назад", "□ Anixart watched   X player   O back");
         if (view->detail_tab == VIDEO && view->video.level == VIDEO_PLAYER)
             footer = policy == HISTORY_WAIT_STORAGE || policy == HISTORY_UNAVAILABLE || view->wifi_recovering ||
                      view->progress_warning || view->video_status == -1 ?
                 TR("O: назад", "O: back") : TR("X: запустить  O: назад", "X: play  O: back");
         if (view->detail_tab == VIDEO && view->progress_read_error)
             footer = TR("X: повторить чтение  O: назад", "X: retry reading  O: back");
-        if (view->detail_tab == COMMENTS) ui_font_text(14, 258, 450, 0, muted,
-            TR("□/△: страницы комментариев", "□/△: comment pages"));
+
     } else if (view->show_hubs) {
         ui_font_text(25, 91, 430, 0, white, TR("Домашние хабы в порядке подключения", "Home hubs in connection order"));
         for (int i = 0; i < view->hubs.count; ++i) {
@@ -572,12 +601,12 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
         const char *language = view->settings->language == LANGUAGE_SYSTEM ? TR("Системный", "System") :
                                view->settings->language == LANGUAGE_RUSSIAN ? "Русский" : "English";
         const char *yes = TR("Вкл.", "On"), *no = TR("Выкл.", "Off");
-        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "", "", "" };
-        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Домашние хабы", "Debug: память и ресурсы", "Выйти из аккаунта", "Закрыть Hikari" };
-        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Home hubs", "Debug: memory and resources", "Sign out", "Close Hikari" };
+        const char *values[] = { language, view->settings->list_posters ? yes : no, view->settings->hide_spoilers ? yes : no, "", "", "", "", "" };
+        const char *const ru[] = { "Язык", "Постеры в списках", "Скрывать спойлеры", "Домашние хабы", "Управление", "Debug: память и ресурсы", "Выйти из аккаунта", "Закрыть Hikari" };
+        const char *const en[] = { "Language", "List posters", "Hide spoilers", "Home hubs", "Controls", "Debug: memory and resources", "Sign out", "Close Hikari" };
         for (int i = 0; i < OPTIONS_COUNT; ++i) {
-            ui_font_text(25, 91 + i * 18, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
-            ui_font_text(290, 91 + i * 18, 140, 0, muted, values[i]);
+            ui_font_text(25, 91 + i * 16, 260, 0, i == view->option ? accent : white, TR(ru[i], en[i]));
+            ui_font_text(290, 91 + i * 16, 140, 0, muted, values[i]);
         }
         if (view->confirm_logout) ui_font_text(25, 218, 430, 0, accent,
             TR("Удалить сеанс на PSP? X: выйти  O: отмена", "Remove session on PSP? X: sign out  O: cancel"));
@@ -633,27 +662,37 @@ static void render(View *view, const Profile *profile, const HistoryStore *histo
             ui_font_text(view->settings->list_posters ? 304 : 413, y, 42, 0, muted, release->year);
         }
         if (view->settings->list_posters) draw_image(view, 354, 91, 109, 140);
-        if (page && (page->page || page->next))
-            snprintf(label, sizeof(label), "%s %d%s", TR("Стр.", "Page"), page->page + 1, page->next ? " >" : "");
+        if (page && page->total >= 0)
+            snprintf(label, sizeof(label), TR("Стр. %d | всего %d", "Page %d | total %d"), page->page + 1, page->total);
+        else if (page && (page->page || page->next))
+            snprintf(label, sizeof(label), "%s %d%s", TR("Стр.", "Page"), page->page + 1, page->next ? " +" : "");
         else snprintf(label, sizeof(label), "%u-%u / %u%s", (unsigned int)(start + 1),
                       (unsigned int)end, (unsigned int)count, source->truncated ? "+" : "");
-        ui_font_text(379, 67, 90, 0, muted, label);
+        ui_font_text(315, 67, 151, 0, muted, label);
     }
-    if (!view->details && view->tab == LIBRARY) footer = TR("L/R: раздел  Влево/вправо: список  X: открыть", "L/R: tab  Left/right: list  X: open");
-    if (!view->details && view->tab == FIND) footer = TR("L/R: раздел  SELECT: новый запрос  X: открыть", "L/R: tab  SELECT: new search  X: open");
-    ui_font_text(14, 246, 452, 0, view->log_status < 0 ? accent : muted, footer);
+    if (!view->details && view->tab == LIBRARY) footer = TR("X открыть   L/R раздел   ←/→ список", "X open   L/R tabs   Left/right list");
+    if (!view->details && view->tab == FIND) footer = TR("X открыть   L/R раздел   SELECT поиск", "X open   L/R tabs   SELECT search");
+    ui_font_text(14, 240, 452, 0, view->log_status < 0 ? accent : muted, footer);
     if (view->progress_warning) {
-        ui_font_text(14, 258, 432, 0, accent,
+        ui_font_text(14, 256, 432, 0, accent,
             TR("Позиция не сохранена. Повторяем запись…", "Progress not saved. Retrying…"));
     } else if (view->history_auth_warning || view->history_warning) {
-        ui_font_text(14, 258, 432, 0, accent, view->history_auth_warning ?
+        ui_font_text(14, 256, 432, 0, accent, view->history_auth_warning ?
             TR("История ждёт проверки профиля или входа", "History pending: verify profile or sign in") :
             TR("Хранилище истории недоступно. Повторяем…", "History storage unavailable. Retrying…"));
     } else if (view->log_status < 0) {
         snprintf(label, sizeof(label), "Log I/O: 0x%08X", (unsigned int)view->log_status);
-        ui_font_text(14, 258, 432, 0, accent, label);
+        ui_font_text(14, 256, 432, 0, accent, label);
+    } else if (view->details && view->detail_tab == COMMENTS) {
+        ui_font_text(14, 256, 452, 0, muted, TR("□/△ страницы комментариев", "□/△ comment pages"));
+    } else if (view->details && view->detail_tab == VIDEO && view->video.level == VIDEO_EPISODE) {
+        ui_font_text(14, 256, 452, 0, muted, TR("SELECT обновить отметки с сервера", "SELECT refresh watched episodes from server"));
+    } else if (!view->details && page && page->status == LOADING) {
+        ui_font_text(14, 256, 452, 0, muted, TR("O отменить   L/R другой раздел", "O cancel   L/R another tab"));
     } else if (!view->details && ((page && page->status == LOADED) || view->tab == DISCOVER)) {
-        ui_font_text(14, 258, 432, 0, muted, TR("□: предыдущая  △: ещё  START: настройки", "□: previous  △: more  START: settings"));
+        ui_font_text(14, 256, 432, 0, muted, view->tab == LIBRARY ?
+            TR("□/△ страницы   SELECT обновить   START настройки", "□/△ pages   SELECT refresh   START settings") :
+            TR("□/△ страницы   START настройки", "□/△ pages   START settings"));
     }
     present(view);
 }
@@ -954,6 +993,7 @@ static void service_wifi_restore(WifiRecovery *wifi, uint64_t *retry_at, int *ar
 static void reload_video_choices(View *view, enum VideoLevel level)
 {
     playback_reset_choices(&view->video, level);
+    view->episode_watch_error = 0;
     view->video_status = LOADING;
     view->notice = 0;
     view->progress_read_error = 0;
@@ -1387,6 +1427,8 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                 hikari_log_sync();
                 view.notice = log_status >= 0;
             }
+        } else if (view.controls) {
+            if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_START)) view.controls = 0;
         } else if (view.fullscreen) {
             if (pressed & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) view.fullscreen = 0;
             else if (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT | PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
@@ -1469,7 +1511,30 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                     }
                 } else if (view.video_status == LOADED && video->count > 0) {
                     if (video->level == VIDEO_EPISODE && (pressed & PSP_CTRL_SQUARE) && !power_state_network_changed()) {
-                        if (playback_toggle(settings->executable, video, profile->id)) view.progress_read_error = 1;
+                        if (cancel_fetch(&view, &history, &history_retry_at)) {
+                            reject_active_profile(&view, catalog, profile, actions, &history);
+                            continue;
+                        }
+                        if (!power_state_network_current(generation)) continue;
+                        VideoChoice *choice = &video->choices[video->selected];
+                        int watched = !choice->watched;
+                        int result = actions->episode_watch(token, video, watched);
+                        if (result == CATALOG_AUTH_REQUIRED) {
+                            reject_active_profile(&view, catalog, profile, actions, &history);
+                            continue;
+                        }
+                        view.episode_watch_error = result != 0;
+                        if (!result) {
+                            choice->remote_watched = choice->watched ? 1 : 2;
+                            if (playback_toggle(settings->executable, video, profile->id)) view.progress_read_error = 1;
+                            choice->remote_watched = watched ? 1 : 2;
+                            choice->watched = watched;
+                        }
+                        continue;
+                    }
+                    if (video->level == VIDEO_EPISODE && (pressed & PSP_CTRL_SELECT)) {
+                        view.episode_watch_error = 0;
+                        reload_video_choices(&view, VIDEO_EPISODE);
                         continue;
                     }
                     if (pressed & PSP_CTRL_UP) video->selected = (video->selected + video->count - 1) % video->count;
@@ -1553,6 +1618,7 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                 }
                 if (view.option == SET_LOGOUT) { view.confirm_logout = 1; view.notice = 0; continue; }
                 if (view.option == SET_DEBUG) { view.debug = 1; view.notice = 0; continue; }
+                if (view.option == SET_CONTROLS) { view.controls = 1; continue; }
                 if (view.option == SET_HUBS) {
                     view.show_hubs = 1;
                     view.hub_selection = 0;
@@ -1607,6 +1673,11 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                 for (int i = 0; i < 5; ++i) profile->counts[i] = -1;
                 stats_requested = 0;
             }
+        } else if (view.tab == LIBRARY && (pressed & PSP_CTRL_SELECT)) {
+            if (fetch.thread >= 0) atomic_store(&fetch.cancelled, 1);
+            clear_catalog_cache();
+            view.library = (Page){ .status = LOADING };
+            view.notice = 0;
         } else if (view.tab == FIND && ((pressed & PSP_CTRL_SELECT) ||
                    ((pressed & PSP_CTRL_CROSS) && page->status == IDLE))) {
             char query[sizeof(view.query)];
