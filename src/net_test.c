@@ -394,12 +394,8 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
 
 static int load_details(const char *token, int id, ReleaseDetails *details)
 {
-    if (active_profile_id > 0 && !disk_cache_quarantined &&
-        !catalog_disk_read(settings.executable, active_profile_id, id, details, sizeof(*details)) &&
-        details->release.id == id && details->screenshot_count <= MAX_SCREENSHOTS) {
-        hikari_log("Catalog disk cache: release %d", id);
-        return 0;
-    }
+    /* Release responses include personal list status. Read it freshly instead
+       of masking changes made by another client with the disk metadata cache. */
     char route[96];
     snprintf(route, sizeof(route), "/release/%d", id);
     int http_status;
@@ -509,7 +505,7 @@ static int episode_watch(const char *token, const Playback *video, int watched)
     snprintf(route, sizeof(route), "/episode/%s/%d/%d/%d", watched ? "watch" : "unwatch",
              video->release, video->source, video->choices[video->selected].id);
     int http_status, code;
-    cJSON *root = authenticated_request_status("Episode watched", route, token, NULL, 1, API_FORM, &http_status);
+    cJSON *root = authenticated_request_status("Episode watched", route, token, "", 1, API_FORM, &http_status);
     int denied = auth_denied(root, http_status);
     int rc = api_code(root, &code) == 0 && code == 0 ? 0 : -1;
     cJSON_Delete(root);
@@ -578,12 +574,23 @@ static HistoryResult record_history(const char *token, int release, int source, 
     char route[96];
     snprintf(route, sizeof(route), "/history/add/%d/%d/%d", release, source, episode);
     int http_status, code = -1;
-    cJSON *root = authenticated_request_status("Record history", route, token, NULL, 1, API_FORM, &http_status);
+    cJSON *root = authenticated_request_status("Record history", route, token, "", 1, API_FORM, &http_status);
     int parsed = api_code(root, &code);
     cJSON_Delete(root);
     if (!parsed) hikari_log("Record history: API code %d", code);
     else if (api_http_auth_denied(http_status)) hikari_log("Record history: HTTP auth denied (%d)", http_status);
     else hikari_log("Record history: no API code, retry pending");
+    HistoryResult result = history_result_from_response(http_status, code);
+    if (result != HISTORY_RECORDED) return result;
+    /* Anixapp marks the started episode watched as well as adding history.
+       Keep the durable outbox item until both idempotent writes succeed. */
+    snprintf(route, sizeof(route), "/episode/watch/%d/%d/%d", release, source, episode);
+    code = -1;
+    root = authenticated_request_status("Record watched episode", route, token, "", 1, API_FORM, &http_status);
+    parsed = api_code(root, &code);
+    cJSON_Delete(root);
+    if (!parsed) hikari_log("Record watched episode: API code %d", code);
+    else hikari_log("Record watched episode: retry pending, HTTP %d", http_status);
     return history_result_from_response(http_status, code);
 }
 
