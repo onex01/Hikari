@@ -242,3 +242,32 @@ int history_store_rebind(HistoryStore *store, const char *executable, int profil
     /* The new profile can retry its load, but only after the old one is durable. */
     return history_store_load(store, executable, profile);
 }
+
+static int contains_episode(const HistoryQueue *queue, int release, int source, int episode)
+{
+    for (int i = 0; i < queue->count; ++i) {
+        const HistoryEntry *entry = &queue->entries[i];
+        if (entry->release == release && entry->source == source && entry->episode == episode) return 1;
+    }
+    return 0;
+}
+
+int history_store_prepare_unwatch(HistoryStore *store, const char *executable,
+                                  int release, int source, int episode)
+{
+    if (history_store_reload(store, executable)) return -1;
+    if (contains_episode(&store->queue, release, source, episode)) return 1;
+    if (!store->dirty) return 0;
+    HistoryStore disk = {0};
+    char path[256];
+    unsigned slot = store->serial & 1u;
+    if (slot_path(path, executable, store->profile, slot)) return -1;
+    /* The successor may be readable after a failed sync. Inspect the last
+       confirmed slot, whose serial has not advanced on that failed write. */
+    int found = read_slot(path, store->profile, slot, &disk);
+    if (found < 0 || (!found && store->serial) || (found && disk.serial != store->serial)) return -1;
+    if (!contains_episode(&disk.queue, release, source, episode)) return 0;
+    /* A confirmed automatic watch still exists in the old disk snapshot.
+       Make its removal durable before sending an explicit unwatch. */
+    return history_store_persist(store, executable);
+}

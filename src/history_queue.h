@@ -38,6 +38,9 @@ int history_store_load(HistoryStore *store, const char *executable, int profile)
 int history_store_reload(HistoryStore *store, const char *executable);
 int history_store_save(HistoryStore *store, const char *executable);
 int history_store_persist(HistoryStore *store, const char *executable);
+/* 0 ready, 1 matching write pending, -1 cannot make its removal durable. */
+int history_store_prepare_unwatch(HistoryStore *store, const char *executable,
+                                  int release, int source, int episode);
 int history_store_rebind(HistoryStore *store, const char *executable, int profile);
 
 #endif

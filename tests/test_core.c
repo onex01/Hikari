@@ -914,6 +914,30 @@ static void history_store_tests(void)
     assert(!history_store_load(&reopened, executable, 42) && reopened.queue.count == 2);
 }
 
+static void history_unwatch_tests(void)
+{
+    const char *executable = "unwatch/EBOOT.PBP";
+    HistoryStore store, reopened;
+    assert(!mkdir("unwatch", 0700));
+    assert(!history_store_load(&store, executable, 42));
+    assert(!history_queue_push(&store.queue, 12, 8, 3));
+    store.dirty = 1;
+    assert(!history_store_persist(&store, executable));
+    assert(history_store_prepare_unwatch(&store, executable, 12, 8, 3) == 1);
+    assert(!history_store_prepare_unwatch(&store, executable, 12, 8, 4));
+    history_queue_finish(&store.queue, 0, HISTORY_RECORDED, 0);
+    store.dirty = 1;
+    fail_sync_after = 1;
+    assert(history_store_persist(&store, executable) < 0 && store.dirty);
+    /* The readable successor has no entry, but its removal was not durable. */
+    assert(!history_store_prepare_unwatch(&store, executable, 12, 9, 3) && store.dirty);
+    fail_sync_after = 1;
+    assert(history_store_prepare_unwatch(&store, executable, 12, 8, 3) < 0 && store.dirty);
+    assert(!history_store_prepare_unwatch(&store, executable, 12, 8, 3) && !store.dirty);
+    assert(!history_store_load(&reopened, executable, 42) && !reopened.queue.count);
+    assert(!history_store_prepare_unwatch(&reopened, executable, 12, 8, 3));
+}
+
 static void history_fairness_tests(void)
 {
     HistoryQueue queue = {0};
@@ -1337,6 +1361,7 @@ int main(int argc, char **argv)
     }
     catalog_disk_tests();
     history_queue_tests();
+    history_unwatch_tests();
     history_fairness_tests();
     deferred_shutdown_tests();
     history_store_tests();

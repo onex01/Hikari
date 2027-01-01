@@ -394,7 +394,8 @@ static void render_video(View *view, const Profile *profile, HistoryPlayback pol
         int first = video->selected / 5 * 5;
         if (view->episode_watch_error)
             ui_font_text(178, 97, 275, 0, accent, view->episode_watch_error == 2 ?
-                TR("История в очереди. Подождите.", "Wait for history to sync.") :
+                TR("История в очереди. Подождите.", "Wait for history to sync.") : view->episode_watch_error == 3 ?
+                TR("Не удалось сохранить историю", "Could not save history") :
                 TR("Отметка не отправлена. □ повторить", "Mark not sent. □ retry"));
         for (int i = first; i < first + 5 && i < video->count; ++i) {
             const VideoChoice *choice = &video->choices[i];
@@ -1520,18 +1521,12 @@ int catalog_ui_run(Catalog *catalog, Profile *profile, const char *version, int 
                         if (!power_state_network_current(generation)) continue;
                         VideoChoice *choice = &video->choices[video->selected];
                         int watched = !choice->watched;
-                        int pending = 0;
-                        if (!watched && history.profile == profile->id) {
-                            /* Joining the history worker above prevents an ACK
-                               from racing this check and the manual unwatch. */
-                            for (int i = 0; i < history.queue.count; ++i) {
-                                const HistoryEntry *entry = &history.queue.entries[i];
-                                if (entry->release == video->release && entry->source == video->source &&
-                                    entry->episode == choice->id) pending = 1;
-                            }
-                        }
+                        int pending = !watched && history.profile == profile->id ?
+                            history_store_prepare_unwatch(&history, settings->executable,
+                                                          video->release, video->source, choice->id) : 0;
                         if (pending) {
-                            view.episode_watch_error = 2;
+                            view.episode_watch_error = pending > 0 ? 2 : 3;
+                            if (pending < 0) view.history_warning = 1;
                             history_retry_at = 0;
                             continue;
                         }
