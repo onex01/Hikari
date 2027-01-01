@@ -337,6 +337,26 @@ static int load_catalog(const char *executable, Catalog *catalog, char token[TOK
     return startup_network_ready();
 }
 
+#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS
+/* Compare both read-only list routes on the API owner's thread. Never log IDs,
+   credentials, routes, release names or response bodies. Not enabled in production. */
+static void profile_list_diagnostic(const char *token, enum LibraryList list, int page)
+{
+    char route[96];
+    snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0&filter=0", list + 1, page);
+    int http_status = 0, code = -1;
+    cJSON *root = catalog_request("Bookmarks self diagnostic", route, token, NULL, 1, API_READ, &http_status);
+    api_code(root, &code);
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "content");
+    if (!items) items = cJSON_GetObjectItemCaseSensitive(root, "releases");
+    const cJSON *total = cJSON_GetObjectItemCaseSensitive(root, "total_count");
+    hikari_log("Bookmarks self diagnostic: list %d page %d HTTP %d API %d count %d total %d",
+               list, page, http_status, code, cJSON_IsArray(items) ? cJSON_GetArraySize(items) : -1,
+               cJSON_IsNumber(total) ? total->valueint : -1);
+    cJSON_Delete(root);
+}
+#endif
+
 static int load_page(const char *token, enum LibraryList list, int page, const char *query,
                      Catalog *catalog, int *has_next, int *total)
 {
@@ -372,7 +392,12 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     } else if (list == HISTORY) {
         snprintf(route, sizeof(route), "/history/%d", page);
     } else {
-        snprintf(route, sizeof(route), "/profile/list/all/%d/%d?sort=1&filter_announce=0", list + 1, page);
+#ifdef HIKARI_PROFILE_LIST_DIAGNOSTICS
+        profile_list_diagnostic(token, list, page);
+#endif
+        /* Match Anixapp's profileListByProfile using only the confirmed owner. */
+        snprintf(route, sizeof(route), "/profile/list/all/%d/%d/%d?sort=1&filter_announce=0&filter=0",
+                 active_profile_id, list + 1, page);
     }
     const char *stage = list == SEARCH ? "Search" : list == FAVORITES ? "Favorites" :
                         list == HISTORY ? "History" : list >= MORE_RECOMMENDED ? "Discovery page" : "Bookmarks";
@@ -387,7 +412,7 @@ static int load_page(const char *token, enum LibraryList list, int page, const c
     /* /filter reports the size of this page as total_count, even on later pages. */
     if (rc == 0 && list == MORE_RELEASES) *has_next = catalog->count >= 25;
     cJSON_Delete(root);
-    if (rc == 0) hikari_log("%s: %u releases, next=%d", stage, (unsigned int)catalog->count, *has_next);
+    if (rc == 0) hikari_log("%s: %u releases, total=%d, next=%d", stage, (unsigned int)catalog->count, *total, *has_next);
     hikari_log_sync();
     return denied ? CATALOG_AUTH_REQUIRED : rc;
 }
