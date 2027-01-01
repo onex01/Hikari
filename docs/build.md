@@ -20,6 +20,7 @@ make -j4 PSPDEV=/path/to/pspdev WIFI_PROFILE=2
 | `make WIFI_PROFILE=2` | `build/profile-2/EBOOT.PBP` |
 | `make clean WIFI_PROFILE=2` | Очистка артефактов профиля №2 |
 | `make rebuild WIFI_PROFILE=2` | Очистка и пересборка профиля №2 |
+| `make test` | Хостовые C-тесты с ASan и UBSan |
 
 `WIFI_PROFILE` задаёт предпочтительный сохранённый профиль инфраструктуры PSP
 от 1 до 9. При его отсутствии приложение ищет другой сохранённый профиль.
@@ -96,10 +97,14 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="054c", ATTR{idPro
 
 ## Проверки
 
-`sh tests/run.sh` запускает тесты HTTP, cJSON, каталога, настроек хаба и разборщиков
-медиа под ASan/UBSan. Если установлен `libcjson-dev`, используйте
-`CJSON_LIB=-lcjson sh tests/run.sh`; также можно указать путь к библиотеке.
+`make test` или `sh tests/run.sh` запускает тесты HTTP, cJSON, каталога,
+настроек хаба и разборщиков медиа под ASan/UBSan. Если установлен `libcjson-dev`,
+используйте `CJSON_LIB=-lcjson make test`; также можно указать путь к библиотеке.
 При необходимости каталог PSPDEV с заголовками задаётся через `PSPDEV`.
+LeakSanitizer включён по умолчанию. В окружениях, где он не может работать
+из-за ограничений `ptrace`, его можно выключить для локального прогона командой
+`ASAN_OPTIONS=detect_leaks=0 make test`. Эта настройка не отключает AddressSanitizer
+или UndefinedBehaviorSanitizer.
 
 Исходный архив FFmpeg и собранные статические библиотеки находятся в
 `build/ffmpeg/`; лицензионные условия FFmpeg и текст LGPL 2.1 — в файлах

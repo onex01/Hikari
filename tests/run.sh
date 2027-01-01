@@ -14,6 +14,6 @@ test_binary="$PWD/build/host/test_core"
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/hikari-tests.XXXXXX")
 trap 'rm -rf -- "$test_dir"' EXIT
 cd "$test_dir"
-ASAN_OPTIONS=detect_leaks=1 "$test_binary"
-ASAN_OPTIONS=detect_leaks=1 "$test_binary" osk-status
-ASAN_OPTIONS=detect_leaks=1 "$test_binary" osk-shutdown
+ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}" "$test_binary"
+ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}" "$test_binary" osk-status
+ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}" "$test_binary" osk-shutdown

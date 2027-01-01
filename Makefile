@@ -12,7 +12,7 @@ FFMPEG_DIR := build/ffmpeg/ffmpeg-6.1.2
 FFMPEG_LIBS := $(FFMPEG_DIR)/libavformat/libavformat.a $(FFMPEG_DIR)/libavcodec/libavcodec.a \
                $(FFMPEG_DIR)/libavutil/libavutil.a
 
-.PHONY: all clean rebuild help
+.PHONY: all clean rebuild test help
 
 all: $(FFMPEG_LIBS) | $(BUILD_DIR)
 	+$(PSP_MAKE) all
@@ -32,7 +32,11 @@ rebuild:
 	+$(MAKE) clean
 	+$(MAKE) all
 
+test:
+	sh tests/run.sh
+
 help:
 	@echo 'make [WIFI_PROFILE=1]         Build build/profile-1/EBOOT.PBP (default)'
 	@echo 'make clean [WIFI_PROFILE=1]   Clean the selected profile'
 	@echo 'make rebuild [WIFI_PROFILE=1] Clean and rebuild the selected profile'
+	@echo 'make test                    Run host-side C tests with sanitizers'
