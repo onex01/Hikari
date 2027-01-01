@@ -28,7 +28,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 LAN = tuple(ipaddress.ip_network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 LIBRIA_CDN = re.compile(r"cache(?:-cloud[0-9]+)?\.libria\.fun\Z")
-KODIK_CDN = re.compile(r"(?:get|cloud)[0-9]*\.(?:kodik-storage|solodcdn)\.com\Z")
+KODIK_CDN = re.compile(r"(?:(?:get|cloud)[0-9]*\.(?:kodik-storage|solodcdn)\.com|sky\.solodcdn\.com)\Z")
 KODIK_HOSTS = {"kodikplayer.com", "kodik.info", "kodik.biz", "kodik.cc"}
 JOB_PATH = re.compile(r"/jobs/([0-9a-f]{32})/(index\.m3u8|segment[0-9]{5}\.ts)\Z")
 JOB_CANCEL = re.compile(r"/jobs/([0-9a-f]{32})/cancel\Z")
@@ -99,7 +99,7 @@ class KodikResolver:
         if time.monotonic() >= self.deadline:
             raise KodikStopped("startup time limit exceeded")
 
-    def text(self, host, path, limit, stage):
+    def text(self, host, path, limit, stage, headers=None):
         self.check()
         if not KODIK_REQUEST_SLOTS.acquire(blocking=False):
             self.log(stage, host, "request limit reached")
@@ -113,7 +113,7 @@ class KodikResolver:
             nonlocal data, outcome
             try:
                 opener = build_opener(NoRedirect(), HTTPSHandler(context=self.context))
-                request = Request(f"https://{host}{path}", headers={"User-Agent": "Hikari Home Hub"})
+                request = Request(f"https://{host}{path}", headers={"User-Agent": "Hikari Home Hub", **(headers or {})})
                 with opener.open(request, timeout=KODIK_REQUEST_TIMEOUT) as response:
                     chunks = bytearray()
                     while len(chunks) <= limit and not abandoned.is_set():
@@ -167,27 +167,40 @@ class KodikResolver:
             abandoned.set()
 
     def candidates(self, source):
+        if not valid_source(source):
+            return
         url = urlsplit(source)
+        if url.netloc not in KODIK_HOSTS:
+            return
         path = url.path + ("?" + url.query if url.query else "")
+        # Anixart's embed URL already carries the standard endpoint fields.
+        # A provider's HTML failure need not make its JSON endpoint unavailable.
+        metadata = re.fullmatch(r"/(seria|video)/([0-9]{1,128})/([0-9a-fA-F]{1,128})/(?:[0-9]{3,4}p)?", url.path)
+        url_fields = dict(zip(("type", "id", "hash"), metadata.groups())) if metadata else {}
         official = "kodikplayer.com"
         hosts = dict.fromkeys((url.netloc, official, "kodik.info", "kodik.biz", "kodik.cc"))
         seen = set()
         for host in hosts:
             page = self.text(host, path, 256 * 1024, "player page")
-            if page is None:
-                continue
-            matches = re.findall(r"\b\w+\.(hash|id|type)\s*=\s*(['\"])([A-Za-z0-9_-]{1,128})\2\s*;", page)
-            fields = {name: value for name, _, value in matches}
-            if fields.keys() != {"hash", "id", "type"}:
-                self.log("player page", host, "embed metadata not found")
-                continue
-            endpoint = self.endpoint(host, page)
-            if endpoint is None:
+            fields = url_fields
+            endpoint = "/ftor"
+            if page is not None:
+                matches = re.findall(r"\b\w+\.(hash|id|type)\s*=\s*(['\"])([A-Za-z0-9_-]{1,128})\2\s*;", page)
+                html_fields = {name: value for name, _, value in matches}
+                if html_fields.keys() == {"hash", "id", "type"}:
+                    fields = html_fields
+                endpoint = self.endpoint(host, page)
+                if endpoint is None:
+                    continue
+            if not fields:
+                if page is not None:
+                    self.log("player page", host, "embed metadata not found")
                 continue
             query = "?" + urlencode(fields)
             # Embed mirrors do not always serve the video-links endpoint themselves.
             for api_host in dict.fromkeys((host, official)):
-                body = self.text(api_host, endpoint + query, 128 * 1024, "video links")
+                body = self.text(api_host, endpoint + query, 128 * 1024, "video links",
+                                 headers={"Accept": "application/json", "Referer": source})
                 if body is None:
                     continue
                 try:
