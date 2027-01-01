@@ -470,7 +470,7 @@ class Hub:
         return False
 
     def transcode_media(self, directory, source, cancelled, deadline=None, allow_start=None):
-        args = ["-nostdin", "-hide_banner", "-loglevel", "error",
+        args = ["-nostdin", "-hide_banner", "-loglevel", "info",
                 "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-rw_timeout", "10000000",
                 "-f", "hls" if urlsplit(source).path.endswith(".m3u8") else "mov",
                 "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-sn", "-dn",
@@ -593,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             directory = hub.directory / identity
             if state == "ready" or (state == "pending" and job.published
                                     and self.headers.get("X-Hikari-Progressive") == "1"
-                                    and (directory / "segment00001.ts").is_file()):
+                                    and (directory / "segment00000.ts").is_file()):
                 try:
                     file = (directory / name).open("rb")
                     if name == "index.m3u8" and not job.playlist_opened:
@@ -609,6 +609,19 @@ class Handler(BaseHTTPRequestHandler):
             size = os.fstat(file.fileno()).st_size
             start = 0
             byte_range = self.headers.get("Range")
+            if name == "index.m3u8" and byte_range is None and self.headers.get("X-Hikari-Progressive") == "1":
+                # This is a bounded numeric sidecar written from FFmpeg's input
+                # metadata. Never pass upstream log text or URLs to the client.
+                try:
+                    value = (directory / "duration-ms").read_text(encoding="ascii")
+                    if re.fullmatch(r"[0-9]{1,8}", value) and 0 < int(value) <= 86400000:
+                        body = file.read(128 * 1024 + 1)
+                        if len(body) <= 128 * 1024 and body.startswith(b"#EXTM3U\n"):
+                            tag = f"#EXT-X-HIKARI-DURATION:{value}\n".encode("ascii")
+                            return self.reply(200, body[:8] + tag + body[8:], "application/vnd.apple.mpegurl")
+                        file.seek(0)
+                except (OSError, UnicodeError):
+                    pass
             if byte_range is not None:
                 match = re.fullmatch(r"bytes=([0-9]{1,10})-", byte_range)
                 if not match or int(match[1]) >= size:
@@ -695,7 +708,21 @@ def openssl_certificate(host, certificate, private_key):
                     "-keyout", private_key, "-out", certificate], check=True, stderr=subprocess.DEVNULL)
 
 
-def read_encoder_errors(stderr, reasons):
+def record_duration(directory, line):
+    if isinstance(line, str):
+        line = line.encode("utf-8")
+    match = re.match(rb"\s*Duration: ([0-9]{2}):([0-9]{2}):([0-9]{2})\.([0-9]{2}),", line)
+    if match:
+        hour, minute, second, fraction = map(int, match.groups())
+        total = ((hour * 60 + minute) * 60 + second) * 1000 + fraction * 10
+        if minute < 60 and second < 60 and 0 < total <= 86400000:
+            try:
+                (directory / "duration-ms").write_text(str(total), encoding="ascii")
+            except OSError:
+                pass
+
+
+def read_encoder_errors(stderr, reasons, directory=None):
     # Only report fixed categories: FFmpeg errors can include signed URLs.
     patterns = {
         "upstream HTTP error": rb"\b(?:http error|server returned)\s+(\d{3})\b",
@@ -707,6 +734,8 @@ def read_encoder_errors(stderr, reasons):
         "encoder setup error": rb"unknown encoder|error initializing|unrecognized option|matches no streams",
     }
     for line in iter(lambda: stderr.readline(4096), b""):
+        if directory is not None:
+            record_duration(directory, line)
         line = line.lower()
         for reason, pattern in patterns.items():
             match = re.search(pattern, line)
@@ -733,7 +762,7 @@ def process_encoder(ffmpeg, ca_file=None):
                                stderr=subprocess.PIPE, env=env,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             reasons = {}
-            reader = threading.Thread(target=read_encoder_errors, args=(process.stderr, reasons))
+            reader = threading.Thread(target=read_encoder_errors, args=(process.stderr, reasons, Path(args[-1]).parent))
             reader.start()
             try:
                 while process.poll() is None:

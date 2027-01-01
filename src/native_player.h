@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 enum { NATIVE_NEEDS_HUB = -2 };
-typedef struct { const char *host, *key, *certificate, *fingerprint; int public_tls; } HomeHub;
+typedef struct { const char *host, *key, *certificate, *fingerprint; int public_tls; unsigned duration_ms; } HomeHub;
 int native_play(const char *url, unsigned resume, const HomeHub *hub, PlaybackResult *result,
                 PlaybackStarted started, void *context);
 #endif

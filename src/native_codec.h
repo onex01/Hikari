@@ -12,5 +12,5 @@ void decoder_drop_picture(Decoder *decoder);
 int decoder_is_software(const Decoder *decoder);
 int decoder_audio(Decoder *decoder, const unsigned char *data, size_t size, int rate, int mp3);
 void decoder_present(Decoder *decoder, unsigned sar_num, unsigned sar_den, int wide,
-                     const char *status, unsigned progress);
+                     const char *status, unsigned progress, unsigned buffer_start, unsigned buffered);
 #endif

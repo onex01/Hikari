@@ -54,7 +54,7 @@ typedef struct {
     uint64_t hud_until;
     atomic_int growing;
     const HomeHub *hub;
-    atomic_uint duration;
+    atomic_uint duration, prepared, buffered;
 } Player;
 
 static uint64_t now(void)
@@ -67,13 +67,21 @@ static void present(Player *p, int paused)
     char status[96];
     unsigned duration = atomic_load(&p->duration), position = p->position / 1000, end = duration / 1000;
     int visible = paused || now() < p->hud_until;
-    if (visible)
-        snprintf(status, sizeof(status), "%02u:%02u / %02u:%02u%s    %s    %s", position / 60, position % 60,
-                 end / 60, end % 60, atomic_load(&p->growing) ? " +" : "", paused ? "PAUSE" : "PLAY",
-                 p->wide ? "16:9" : "AUTO");
-    unsigned progress = duration ? (uint64_t)p->position * 456 / duration : 0;
+    if (visible) {
+        if (duration)
+            snprintf(status, sizeof(status), "%02u:%02u / %02u:%02u    %s    %s", position / 60, position % 60,
+                     end / 60, end % 60, paused ? "PAUSE" : "PLAY", p->wide ? "16:9" : "AUTO");
+        else snprintf(status, sizeof(status), "%02u:%02u / --:--    %s    %s", position / 60, position % 60,
+                      paused ? "PAUSE" : "PLAY", p->wide ? "16:9" : "AUTO");
+    }
+    unsigned scale = duration ? duration : atomic_load(&p->prepared);
+    unsigned progress = scale ? (uint64_t)p->position * 456 / scale : 0;
+    unsigned buffered = scale ? (uint64_t)atomic_load(&p->buffered) * 456 / scale : 0;
+    if (buffered < progress) buffered = progress;
     decoder_present(p->codec, p->sar_num ? p->sar_num : 1, p->sar_den ? p->sar_den : 1,
-                    p->wide, visible ? status : NULL, progress > 456 ? 456 : progress);
+                    p->wide, visible ? status : NULL, progress > 456 ? 456 : progress,
+                    progress > 456 ? 456 : progress,
+                    buffered > 456 ? 456 : buffered);
 }
 
 static int controls(Player *p)
@@ -89,7 +97,7 @@ static int controls(Player *p)
         p->wide = !p->wide;
         p->hud_until = now() + 5000000;
     }
-    unsigned duration = atomic_load(&p->duration);
+    unsigned duration = atomic_load(&p->prepared);
     if (duration && (pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
         unsigned ms = p->position;
         if (pressed & PSP_CTRL_LEFT) ms = ms > 10000 ? ms - 10000 : 0;
@@ -187,6 +195,7 @@ static int download(SceSize size, void *argument)
         }
         if (rc || !response.length) { rc = -1; break; }
         position += ms;
+        atomic_store(&p->buffered, position);
     }
     free(playlist_buffer);
     atomic_store(&p->done, atomic_load(&p->stop) || rc < 0 ? -1 : 1);
@@ -235,7 +244,10 @@ static int open_playlist(Player *p, const char *url, char *buffer, unsigned mini
             next.body = next.cursor = body + 8;
             p->playlist = next;
             atomic_store(&p->growing, next.growing);
-            atomic_store(&p->duration, next.duration);
+            atomic_store(&p->prepared, next.duration);
+            unsigned total = next.total_duration;
+            if (!total && p->hub) total = p->hub->duration_ms;
+            atomic_store(&p->duration, total);
             return 0;
         }
         ++variants;
@@ -398,6 +410,7 @@ static int run_hls(Player *p)
 {
     https_media_set_interrupt(p->net, stream_interrupted, p);
     p->start = p->position = native_hls_seek(&p->playlist, p->target);
+    atomic_store(&p->buffered, p->start);
     native_ts_init(&p->ts, p->video, p->audio, sample, p);
     atomic_store(&p->read, 0);
     atomic_store(&p->written, 0);
@@ -572,6 +585,8 @@ static int run_mp4(Player *p, const char *url)
         hikari_log("MP4 duration unavailable: %lld", (long long)duration);
         goto done;
     }
+    atomic_store(&p->duration, duration / 1000);
+    atomic_store(&p->prepared, duration / 1000);
     if (mp4_config(p, track->codecpar) || !avc_frame_hardware_supported(&p->frame)) {
         p->needs_hub = 1;
         hikari_log("MP4 needs hub: profile=%u level=%u size=%ux%u references=%u", p->frame.profile,
@@ -599,6 +614,9 @@ static int run_mp4(Player *p, const char *url)
                                        track->time_base, (AVRational){1,90000});
             if (pts < 0) pts = 0;
             if (p->first_pts == UINT64_MAX) p->position = p->start = pts / 90;
+            /* Show a fetched packet timestamp without estimating time from
+               byte offsets in a variable-bitrate MP4. */
+            atomic_store(&p->buffered, pts / 90);
             if (sample(p, 0x1b, packet->data, packet->size, pts)) goto done;
         } else if (index == audio) {
             if (queue_mp4_audio(p, format->streams[audio]->codecpar, packet)) {

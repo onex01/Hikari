@@ -169,6 +169,14 @@ static int parse(NativeHlsPlaylist *list, const char *url, char *body, char vari
             bandwidth = 0;
         } else if (!strcmp(p, "#EXT-X-ENDLIST")) vod = 1;
         else if (!strcmp(p, "#EXT-X-PLAYLIST-TYPE:EVENT")) event = 1;
+        else if (hub && !strncmp(p, "#EXT-X-HIKARI-DURATION:", 23)) {
+            const char *value = p + 23;
+            char *stop;
+            errno = 0;
+            unsigned long total = strtoul(value, &stop, 10);
+            if (*value < '0' || *value > '9' || *stop || errno || !total || total > 86400000) return -1;
+            list->total_duration = total;
+        }
         else if (!strncmp(p, "#EXT-X-MAP:", 11) || !strncmp(p, "#EXT-X-BYTERANGE:", 17)) unsupported = 1;
         else if (!strncmp(p, "#EXT-X-KEY:", 11) && strcmp(p + 11, "METHOD=NONE")) return -1;
     }
@@ -184,6 +192,8 @@ static int parse(NativeHlsPlaylist *list, const char *url, char *body, char vari
         list->duration += ms;
     }
     list->cursor = list->body;
+    if (list->total_duration && list->total_duration + 2000 < list->duration) return -1;
+    if (vod) list->total_duration = list->duration;
     return rc || !list->duration ? -1 : 0;
 }
 

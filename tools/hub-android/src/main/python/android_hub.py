@@ -5,7 +5,7 @@ from pathlib import Path
 import certifi
 from java import jarray, jclass
 
-from home_hub import prepare_pairing, serve
+from home_hub import prepare_pairing, serve, record_duration
 from hub_certificate import issue_certificate
 
 
@@ -15,7 +15,10 @@ def run(directory, host, service):
 
     def encode(args, should_stop):
         strings = jarray(jclass("java.lang.String"))(["-ca_file", certifi.where(), *args])
-        success = service.encode(strings, should_stop)
+        def duration(log):
+            record_duration(Path(args[-1]).parent, log)
+
+        success = service.encode(strings, should_stop, duration)
         if not success:
             print("Home hub: Android FFmpeg did not complete the conversion", flush=True)
         return success

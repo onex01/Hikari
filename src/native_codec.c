@@ -246,7 +246,7 @@ int decoder_picture(Decoder *d)
 }
 
 void decoder_present(Decoder *d, unsigned sar_num, unsigned sar_den, int wide,
-                     const char *status, unsigned progress)
+                     const char *status, unsigned progress, unsigned buffer_start, unsigned buffered)
 {
     static unsigned list[768] __attribute__((aligned(16)));
     typedef struct { short u, v, x, y, z; } Sprite;
@@ -291,21 +291,23 @@ void decoder_present(Decoder *d, unsigned sar_num, unsigned sar_den, int wide,
     }
     sceGuDisable(GU_TEXTURE_2D);
     if (status) {
-        Rectangle *v = sceGuGetMemory(6 * sizeof(*v));
+        Rectangle *v = sceGuGetMemory(8 * sizeof(*v));
         v[0] = (Rectangle){0xff181312, 0, 224, 0, 0};
         v[1] = (Rectangle){0xff181312, 480, 272, 0, 0};
         v[2] = (Rectangle){0xff535050, 12, 229, 0, 0};
         v[3] = (Rectangle){0xff535050, 468, 232, 0, 0};
-        v[4] = (Rectangle){0xffeaab53, 12, 229, 0, 0};
-        v[5] = (Rectangle){0xffeaab53, 12 + progress, 232, 0, 0};
-        sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 6, NULL, v);
+        v[4] = (Rectangle){0xffb8b0aa, 12 + buffer_start, 229, 0, 0};
+        v[5] = (Rectangle){0xffb8b0aa, 12 + buffered, 232, 0, 0};
+        v[6] = (Rectangle){0xffeaab53, 12, 229, 0, 0};
+        v[7] = (Rectangle){0xffeaab53, 12 + progress, 232, 0, 0};
+        sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 8, NULL, v);
     }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
     if (status) {
         ui_font_target(d->draw_offset);
         ui_font_text(12, 234, 456, 0, 0xffeeeeee, status);
-        ui_font_text(12, 251, 456, 0, 0xffeeeeee, "X: Play/Pause   Left/Right: 10s   O: Back   [ ]: HUD   △: Aspect");
+        ui_font_text(12, 251, 456, 0, 0xffeeeeee, "X/START: Pause   </>: 10s   O: Back   [ ]: HUD   △: Aspect");
     }
     d->swap_vcount = sceDisplayGetVcount();
     guSwapBuffersBehaviour(PSP_DISPLAY_SETBUF_NEXTFRAME);

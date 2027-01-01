@@ -42,7 +42,7 @@ public final class HubService extends Service {
         worker = new Thread(() -> {
             try {
                 if (!Python.isStarted()) Python.start(new AndroidPlatform(this));
-                FFmpegKitConfig.setLogLevel(Level.AV_LOG_QUIET);
+                FFmpegKitConfig.setLogLevel(Level.AV_LOG_INFO);
                 FFmpegKitConfig.setLogRedirectionStrategy(LogRedirectionStrategy.NEVER_PRINT_LOGS);
                 status = "Хаб: " + host + ":8443";
                 Python.getInstance().getModule("android_hub").callAttr("run", getFilesDir().getPath(), host, this);
@@ -60,9 +60,10 @@ public final class HubService extends Service {
 
     public boolean shouldStop() { return stopping; }
 
-    public boolean encode(String[] args, PyObject shouldStop) throws InterruptedException {
+    public boolean encode(String[] args, PyObject shouldStop, PyObject metadata) throws InterruptedException {
         CountDownLatch done = new CountDownLatch(1);
-        FFmpegSession session = FFmpegKit.executeWithArgumentsAsync(args, result -> done.countDown(), log -> {}, null);
+        FFmpegSession session = FFmpegKit.executeWithArgumentsAsync(args, result -> done.countDown(),
+                log -> metadata.call(log.getMessage()), null);
         try {
             while (done.getCount() != 0) {
                 if (shouldStop.call().toBoolean()) {

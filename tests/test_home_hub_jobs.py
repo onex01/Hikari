@@ -57,6 +57,30 @@ class HubJobTests(unittest.TestCase):
         self.assertEqual(set(reasons.values()), {'upstream timeout', 'upstream DNS error',
                                                  'upstream connection error'})
 
+    def test_duration_metadata_is_bounded_and_contains_no_upstream_text(self):
+        path = self.root / 'duration-ms'
+        home_hub.record_duration(self.root, b'  Duration: 00:24:13.37, start: 1.4, private-url')
+        self.assertEqual(path.read_text(), '1453370')
+        for line in (b'Duration: N/A', b'Duration: 25:00:00.00,', b'Duration: 00:99:00.00,'):
+            path.unlink(missing_ok=True)
+            home_hub.record_duration(self.root, line)
+            self.assertFalse(path.exists())
+
+    def test_first_segment_serves_progressive_playlist_with_duration(self):
+        _, identity = self.hub.submit(SOURCE.format(1), VIEWER)
+        self.assertTrue(self.encoded.wait(2))
+        folder = self.root / identity
+        (folder / 'segment00001.ts').unlink()
+        (folder / 'index.m3u8').write_bytes(b'#EXTM3U\n#EXTINF:1.001,\nsegment00000.ts\n')
+        home_hub.record_duration(folder, b'Duration: 00:24:00.00, start: 0')
+        self.assertEqual(self.request(identity, 'index.m3u8')[0], 503)
+        status, body = self.request(identity, 'index.m3u8', **{'X-Hikari-Progressive': '1'})
+        self.assertEqual(status, 200)
+        self.assertIn(b'#EXT-X-HIKARI-DURATION:1440000\n', body)
+        self.assertEqual(self.request(identity, 'segment00000.ts')[0], 503)
+        self.assertEqual(self.request(identity, 'segment00000.ts', **{'X-Hikari-Progressive': '1'}),
+                         (200, b'segment'))
+
     def test_startup_logs_only_first_playlist_and_no_capabilities(self):
         source = SOURCE.format(1) + '?token=private'
         with patch('builtins.print') as output:

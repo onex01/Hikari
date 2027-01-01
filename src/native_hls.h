@@ -10,7 +10,7 @@ enum { HLS_UNSUPPORTED = -2 };
 typedef struct {
     char base[VIDEO_URL_SIZE];
     char *body, *cursor, *end;
-    unsigned duration;
+    unsigned duration, total_duration;
     int growing;
 } NativeHlsPlaylist;
 

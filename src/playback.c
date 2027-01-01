@@ -234,6 +234,7 @@ int playback_launch_native(const char *executable, const char *url, const Playba
             return status;
         }
         if (result.frames) start = result.position;
+        unsigned source_duration = result.duration;
         rc = -1;
         for (int i = 0; i < hubs.count; ++i) {
             HubEntry *item = &hubs.entries[i];
@@ -241,7 +242,7 @@ int playback_launch_native(const char *executable, const char *url, const Playba
             int legacy = item->mode == HUB_PINNED && !item->fingerprint[0];
             if (legacy && home_hub_certificate(executable, certificate)) continue;
             const HomeHub hub = {item->host, item->key, legacy ? certificate : NULL, item->fingerprint,
-                                 item->mode == HUB_OPEN || item->mode == HUB_CLOSED};
+                                 item->mode == HUB_OPEN || item->mode == HUB_CLOSED, source_duration};
             result = (PlaybackResult){0};
             hikari_log("Video route: home hub %d", i + 1);
             rc = native_play(url, start, &hub, &result, notify_started, &notice);
